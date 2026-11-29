@@ -21,12 +21,34 @@ test('Search sends the selected tag and tag sort with the filename query', async
   assert.equal(e.elements.explorerTag.value, 'Road Trip');
   assert.equal(e.elements.explorerSort.value, 'tag');
   const search = new URL(e.requests.find(url => url.startsWith('/api/browse/')), 'http://fixture');
-  assert.deepEqual(['q', 'sort', 'tag'].map(key => search.searchParams.get(key)), ['clip', 'tag', 'Road Trip']);
+  assert.deepEqual(['q', 'field', 'sort', 'tag'].map(key => search.searchParams.get(key)), ['clip', 'filename', 'tag', 'Road Trip']);
   e.elements.explorerTag.value = '';
   e.elements.explorerTag.onchange();
   await flush();
   const updated = new URL(e.requests.at(-1), 'http://fixture');
   assert.equal(updated.searchParams.get('tag'), '');
+});
+
+test('Search restores metadata filters, displays saved details, and sends the sort direction', async () => {
+  const item = {name:'Clip.mp4', kind:'video', url:'/video', tags:['Road Trip'],
+    metadata:{title:'Northbound', performers:['Ada Strauss', 'Zoë Vale'], studio:'Ridgeway Films'}};
+  const e = explorer(undefined, {items:[item]},
+    {mode:'search', search:'?q=Ridgeway&field=studio&sort=title&tag=Road+Trip&page=2', tags:true});
+  await flush();
+  assert.equal(e.elements.explorerSearchField.value, 'studio');
+  const metadata = e.elements.explorerItems.children[0].children[0].children[1].children
+    .find(node => node.className === 'item-annotations');
+  assert.deepEqual(metadata.children.map(node => node.children[1].textContent),
+    ['Northbound', 'Ada Strauss, Zoë Vale', 'Ridgeway Films']);
+
+  e.elements.explorerSearchField.value = 'performer';
+  e.elements.explorerSearchField.onchange();
+  e.elements.sortDirection.onclick();
+  await flush();
+  const updated = new URL(e.requests.at(-1), 'http://fixture');
+  assert.deepEqual(['field', 'sort', 'tag', 'direction', 'page'].map(key => updated.searchParams.get(key)),
+    ['performer', 'title', 'Road Trip', 'desc', '1']);
+  assert.equal(e.elements.sortDirection.textContent, 'Descending');
 });
 
 test('video rows expose one file editor action with an encoded file URL', async () => {
@@ -80,7 +102,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
   elements.explorer.dataset = {api:'/api/browse/0/', mode:'browse', root:'0', relative:''};
   if (options.mode) elements.explorer.dataset.mode = options.mode;
   if (options.mode === 'favorites') for (const id of ['favoritesEmpty', 'favoritesEmptyTitle', 'favoritesEmptyDescription', 'favoritesBrowse', 'clearFavoriteFilter', 'explorerPagination']) elements[id] = new Element('div');
-  if (options.mode === 'search') for (const id of ['searchContextLabel', 'searchContextLocation', 'searchContextDetails', 'searchScope']) elements[id] = new Element('div');
+  if (options.mode === 'search') for (const id of ['searchContextLabel', 'searchContextLocation', 'searchContextDetails', 'searchScope', 'explorerSearchField', 'sortDirection']) elements[id] = new Element('div');
   if (options.tags) elements.explorerTag = new Element('select');
   if (options.tools) elements.explorerTools = new Element('details');
   if (automaticIndexing !== undefined) {

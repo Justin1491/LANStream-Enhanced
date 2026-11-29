@@ -465,6 +465,56 @@ class ExplorerRoutes(unittest.TestCase):
         self.assertTrue(original.wait_for_idle())
         self.assertEqual(self.client.get('/api/search?tag=keep').get_json()['total'], 0)
 
+    def test_search_and_sort_video_metadata_with_tags_and_exclusions(self):
+        from library_trash import fingerprint
+
+        (self.root / 'Unlabeled.mp4').touch()
+        self.warm()
+        self.server.directory_index.listing(self.root, 'Private')
+        self.assertTrue(self.server.directory_index.wait_for_idle())
+        index = self.server.directory_index
+
+        def annotate(relative, title, performers, studio, tags):
+            identity = fingerprint(self.root / relative)
+            state = index.file_details(self.root, relative, identity, True)
+            index.file_details(self.root, relative, identity, True, observed=1,
+                               change=dict(version=state['version'], tags=tags,
+                                           metadata=dict(title=title, performers=performers, studio=studio)))
+
+        a, b, untagged = 'Café Clip 2.mp4', 'Café Clip 10.mp4', 'Unlabeled.mp4'
+        annotate(a, 'Northbound 12', ['Zoë Vale', 'Ada Strauss'], 'Ridgeway Films', ['On Location', 'Travel'])
+        annotate(b, 'Northbound 2', ['Björk Hall'], 'Arctic Works', ['Winter'])
+        annotate('Private/Hidden.mp4', 'Northbound 1', ['Björk Hall'], 'Arctic Works', ['Travel'])
+
+        def results(path='/api/search', **query):
+            response = self.client.get(path, query_string=query)
+            self.assertEqual(response.status_code, 200)
+            return response.get_json()
+
+        def names(data):
+            return [item['name'] for item in data['items'] if item['kind'] == 'video']
+
+        self.assertEqual(names(results(field='performer', q='BJÖRK')), [b])
+        self.assertEqual(names(results(field='performer', q='strauss', tag='travel')), [a])
+        self.assertEqual(names(results(field='studio', q='works', tag='travel')), [])
+        self.assertEqual(names(results(field='tag', q='location')), [a])
+        self.assertEqual(names(results(field='all', q='ridgeway')), [a])
+        self.assertEqual(names(results(field='all', q='location')), [a])
+        self.assertEqual(names(results(field='all', q='northbound')), [a, b])
+        self.assertEqual(names(results(field='all', q='BJÖRK')), [b])
+        self.assertEqual(names(results(field='all', q='CAFÉ')), [a, b])
+        self.assertEqual(names(results(q='northbound')), [])
+        self.assertEqual(names(results(field='title', q='CAFÉ')), [])
+        self.assertEqual(results(field='title', q='Northbound', tag='Travel')['items'][0]['metadata']['studio'],
+                         'Ridgeway Films')
+        self.assertEqual(names(results(sort='title')), [b, a, untagged])
+        self.assertEqual(names(results(sort='title', direction='desc')), [a, b, untagged])
+        self.assertEqual(names(results('/api/browse/0/', sort='performer')), [a, b, untagged])
+        self.assertEqual(names(results('/api/browse/0/', sort='studio', direction='desc')), [a, b, untagged])
+        page = index.search([self.root], query='northbound', field='title', sort='title',
+                            excluded={self.server.root_id(self.root): ('Private',)}, page_size=1, page=2)
+        self.assertEqual((page['total'], names(page)), (2, [a]))
+
     def test_search_scope_context_names_authorized_location_without_server_paths(self):
         response = self.client.get('/api/search?scope=folder&root=0&relative=Albums/Nature')
         self.assertEqual(response.status_code, 200)

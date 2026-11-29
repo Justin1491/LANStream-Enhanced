@@ -21,8 +21,8 @@ Cold network-share scans still depend on the server and network. Caching improve
 
 ### Search and background indexing
 
-- **Case-insensitive Unicode filename substring search** across all indexed roots, the current subtree, or the current folder.
-- Results show the library and containing-folder path, with an **Open folder** action.
+- **Case-insensitive search** across all indexed roots, the current subtree, or the current folder. Use **Search by** to search all fields or narrow to filenames, tags, titles, performers, or studios. Partial names work in each field.
+- Results show the filename, saved tags and video metadata, and containing-folder path, with an **Open folder** action.
 - **Automatic recursive indexing** discovers all configured libraries at startup and refreshes them periodically, even without a browser open.
 - **Background indexing controls** show library progress and let you pause or resume/refresh discovery. Interactive browsing and folder refreshes take priority over queued background scans.
 - Coverage indicators show how much has been indexed. Search is partial until discovery finishes, and offline results can be stale.
@@ -48,13 +48,15 @@ Root reordering does not change a Favorite's identity. Missing or renamed items 
 
 Use the **⋯** button beside a file in Browse, Search, or Favorites to open **Edit file**. Add or remove tags and select **Save changes**. The same editor handles renaming when Library Cleanup writes are enabled. You can also add or remove tags directly on a video's detail page. Everyone can reuse the saved tag names. Only people with access to a file can see or change its assignments.
 
-In **Search**, choose a tag to narrow results alongside the filename, file type, and search location. **Sort → Tag** in Browse and Search orders files by their first alphabetical tag, with untagged files last. LANStream remembers tag names even after their last assignment is removed.
+In **Search**, choose a saved tag from the **Tag** filter to narrow results alongside the search text, file type, and search location. **Sort → Tag** in Browse and Search orders files by their first alphabetical tag, with untagged files last in either direction. LANStream remembers tag names even after their last assignment is removed.
 
 Tags follow a file when LANStream renames it or restores it from Library Cleanup Trash. Files replaced, moved, or modified outside LANStream can be treated as new files when the index refreshes. LANStream stores tags in `cache/index.sqlite3`.
 
 ### Video metadata
 
 Use **Edit file** for a video to set its **Title**, add one or more **Performer(s)**, and record its **Studio**. The title appears on the video detail page alongside the actual filename. LANStream saves these fields in `cache/index.sqlite3` and carries them through in-app renames and Trash restores. Plugins with catalog access can read the fields.
+
+Browse and Search can sort by **Title**, **Performer**, or **Studio**. Performer sorting uses the video's first alphabetical performer. Files missing the selected field appear last in either direction.
 
 ### Plugin catalog API
 

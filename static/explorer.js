@@ -5,7 +5,7 @@
   const items = document.getElementById('explorerItems'), status = document.getElementById('explorerStatus');
   const query = document.getElementById('explorerQuery'), sort = document.getElementById('explorerSort');
   const fileType = document.getElementById('fileType');
-  const tagFilter = document.getElementById('explorerTag');
+  const tagFilter = document.getElementById('explorerTag'), searchField = document.getElementById('explorerSearchField');
   const scope = document.getElementById('searchScope'), direction = document.getElementById('sortDirection');
   const density = document.getElementById('gridDensity'), previous = document.getElementById('previousPage'), next = document.getElementById('nextPage');
   const csrf = document.querySelector('meta[name="lanstream-csrf"]').content;
@@ -33,6 +33,11 @@
     fileType.value = state.file_type;
     if (!fileType.value) fileType.value = state.file_type = 'all';
     if (query) query.value = state.q;
+    if (searchField) {
+      searchField.value = params.get('field') || (params.has('q') ? 'filename' : 'all');
+      if (!searchField.value) searchField.value = 'all';
+      state.field = searchField.value;
+    }
     if (sort) sort.value = state.sort;
     if (scope) scope.value = state.scope;
     if (direction) direction.textContent = state.direction === 'desc' ? 'Descending' : 'Ascending';
@@ -188,6 +193,17 @@
       const label = element('div', 'item-label'); label.append(element('span', 'item-name', item.name));
       if (explorer.dataset.mode !== 'browse') label.append(element('span', 'item-location', item.location));
       if (item.tags?.length) label.append(element('span', 'item-tags', item.tags.join(' · ')));
+      if (item.metadata) {
+        const {title, performers, studio} = item.metadata;
+        const details = element('div', 'item-annotations');
+        for (const [field, name, value] of [['title', 'Title', title], ['performer', 'Performers', performers?.join(', ')], ['studio', 'Studio', studio]]) {
+          if (!value || (explorer.dataset.mode === 'browse' && state.sort !== field)) continue;
+          const detail = element('span');
+          detail.append(element('strong', '', name + ' '), element('span', '', value));
+          details.append(detail);
+        }
+        if (details.children.length) label.append(details);
+      }
       const modified = item.mtime == null ? '—' : new Date(item.mtime * 1000).toLocaleString();
       if (explorer.dataset.mode === 'favorites' && item.kind === 'video') {
         const metadata = element('dl', 'item-favorite-meta');
@@ -273,6 +289,7 @@
   }
   function changed() { state.page = 1; load(); }
   if (query) query.oninput = () => { clearTimeout(debounce); state.q = query.value; debounce = setTimeout(changed, 250); };
+  if (searchField) searchField.onchange = () => { clearTimeout(debounce); state.field = searchField.value; changed(); };
   if (sort) sort.onchange = () => { state.sort = sort.value; changed(); };
   if (tagFilter) {
     tagFilter.onchange = () => { state.tag = tagFilter.value; changed(); };

@@ -33,7 +33,7 @@ from PIL import Image, ImageOps
 import pymupdf
 from werkzeug.exceptions import HTTPException
 from hls_streams import HLSStreams
-from directory_index import DirectoryIndex, FILE_TYPE_KINDS, file_fingerprint, root_id, tag_revision, _relative
+from directory_index import DirectoryIndex, FILE_TYPE_KINDS, METADATA_SORTS, SEARCH_FIELDS, file_fingerprint, root_id, tag_revision, _relative
 from library_trash import Conflict, fingerprint
 from image_scheduler import ImageScheduler
 from automatic_thumbnails import AutomaticThumbnails
@@ -1297,11 +1297,16 @@ def explorer_page_args():
     return dict(page=page, page_size=100, file_type=file_type)
 
 
-def explorer_items(result):
+def explorer_items(result, include_metadata=False):
     result['thumbnail_scope'] = thumbnail_session_scope()
     profile, roots, excluded, indexes = explorer_roots()
     flags = directory_index.favorite_flags(profile['id'], result['items']) if profile else []
-    tags = directory_index.indexed_file_tags(result['items'], {root_id(root): root for root in roots})
+    indexed_roots = {root_id(root): root for root in roots}
+    tags = directory_index.indexed_file_tags(result['items'], indexed_roots)
+    if include_metadata:
+        for item, metadata in zip(result['items'], directory_index.indexed_video_details(result['items'], indexed_roots)):
+            if metadata:
+                item['metadata'] = metadata
     routes = dict(folder='browse', video='video_detail', image='image_viewer',
                   pdf='document_viewer', comic='document_viewer', text='text_viewer')
     for number, item in enumerate(result['items']):
@@ -1353,11 +1358,12 @@ def browse(root_index, relpath):
 @app.route('/api/browse/<int:root_index>/<path:relpath>')
 def browse_api(root_index, relpath):
     _, root, relpath, excluded = explorer_context(root_index, relpath)
+    sort = request.args.get('sort', 'name')
     result = directory_index.listing(root, relpath, **explorer_page_args(),
-        sort=request.args.get('sort', 'name'), descending=request.args.get('direction') == 'desc',
+        sort=sort, descending=request.args.get('direction') == 'desc',
         query=request.args.get('q', '')[:500], excluded=excluded,
         include_duration=request.args.get('details') == '1')
-    return jsonify(explorer_items(result))
+    return jsonify(explorer_items(result, include_metadata=sort in METADATA_SORTS))
 
 
 @app.post('/api/refresh/<int:root_index>/', defaults={'relpath': ''})
@@ -1393,14 +1399,19 @@ def search_api():
         recursive = scope == 'subtree'
     tag = request.args.get('tag', '')
     tag = normalized_tag(tag).casefold() if tag else ''
-    result = directory_index.search(roots, query=request.args.get('q', '')[:500], tag=tag,
-        sort='tag' if request.args.get('sort') == 'tag' else 'name',
+    field = request.args.get('field', 'filename')
+    if field not in SEARCH_FIELDS:
+        abort(400)
+    sort = request.args.get('sort', 'name')
+    result = directory_index.search(roots, query=request.args.get('q', '')[:500], field=field, tag=tag,
+        sort=sort if sort in {'tag', *METADATA_SORTS} else 'name',
+        descending=request.args.get('direction') == 'desc',
         excluded=excluded, scope_root=scope_root, scope_relative=scope_relative,
         recursive=recursive, **explorer_page_args())
     result['crawls'] = directory_index.crawl_status(active_profile()['id'], roots) if active_profile() else []
     result['scope_context'] = (dict(root_label=root_label(scope_root, index), relative=scope_relative,
                                     recursive=recursive) if scope_root is not None else None)
-    return jsonify(explorer_items(result))
+    return jsonify(explorer_items(result, include_metadata=True))
 
 
 def normalized_tag(name):

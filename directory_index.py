@@ -28,6 +28,13 @@ FILE_TYPE_KINDS = {
     'documents': ('folder', 'pdf', 'comic', 'text'),
 }
 
+METADATA_SORTS = {
+    'title': "nullif(json_extract(v.metadata,'$.title'),'')",
+    'performer': "(SELECT min(p.value COLLATE NATURAL_NAME) FROM json_each(v.metadata,'$.performers') p)",
+    'studio': "nullif(json_extract(v.metadata,'$.studio'),'')",
+}
+SEARCH_FIELDS = {'all', 'filename', 'tag', *METADATA_SORTS}
+
 
 def root_id(root: Path) -> str:
     return 'root_' + hashlib.sha256(os.path.normcase(os.path.abspath(root)).encode('utf-8')).hexdigest()[:16]
@@ -446,26 +453,29 @@ class DirectoryIndex:
             params = [*params, *kinds]
         sql += ' AND ' + self._visible_sql()
         if tag:
-            sql += ' AND EXISTS (SELECT 1 FROM file_tags t WHERE ' + self._indexed_tag_match() + ' AND t.tag=?)'
+            sql += ' AND EXISTS (SELECT 1 FROM file_tags t WHERE ' + self._indexed_tag_match + ' AND t.tag=?)'
             params = [*params, tag]
         field = {'name': 'e.name COLLATE NATURAL_NAME', 'date': 'e.mtime', 'mtime': 'e.mtime', 'size': 'e.size', 'type': 'e.kind', 'duration': 'm.duration'}.get(sort, 'e.name COLLATE NATURAL_NAME')
         total = db.execute('SELECT count(*) ' + sql, params).fetchone()[0]
         page = min(page, max(1, (total + page_size - 1) // page_size))
-        unknown = '(m.duration IS NULL),' if sort == 'duration' else ''
         if sort == 'tag':
-            field = '(SELECT min(t.tag) FROM file_tags t WHERE ' + self._indexed_tag_match() + ')'
-            unknown = f'({field} IS NULL),'
-        rows = db.execute('SELECT e.* ' + (self._metadata_columns() if include_duration else '') + sql + f" ORDER BY (e.kind='folder') DESC,{unknown}{field} {'DESC' if descending else 'ASC'},e.name COLLATE BINARY,e.rel,e.root LIMIT ? OFFSET ?", [*params, page_size, (page - 1) * page_size]).fetchall()
+            field = f'(SELECT min(t.tag) FROM file_tags t WHERE {self._indexed_tag_match})'
+        elif sort in METADATA_SORTS:
+            field = f'(SELECT {METADATA_SORTS[sort]} FROM video_details v WHERE {self._indexed_video_match}) COLLATE NATURAL_NAME'
+        direction = 'DESC' if descending else 'ASC'
+        rows = db.execute('SELECT e.* ' + (self._metadata_columns() if include_duration else '') + sql +
+                          f" ORDER BY (e.kind='folder') DESC,{field} {direction} NULLS LAST,e.name COLLATE BINARY,e.rel,e.root LIMIT ? OFFSET ?",
+                          [*params, page_size, (page - 1) * page_size]).fetchall()
         items = [{key: row[key] for key in ('name', 'rel', 'kind', 'size', 'mtime')} | {'root_id': row['root'], 'parent': row['rel'].rpartition('/')[0]} for row in rows]
         if include_duration:
             for item, row in zip(items, rows):
                 item.update(duration=row['duration'], metadata_status=row['metadata_status'])
         return dict(items=items, total=total, page=page, page_size=page_size, pages=(total + page_size - 1) // page_size)
 
-    @staticmethod
-    def _indexed_tag_match():
-        return ("e.kind<>'folder' AND t.path=path_key((SELECT path FROM index_roots WHERE root=e.root),e.rel) "
-                'AND t.visible=1 AND t.size=e.size AND t.mtime=e.mtime')
+    _indexed_annotation_match = ('{alias}.path=path_key((SELECT path FROM index_roots WHERE root=e.root),e.rel) '
+                                 'AND {alias}.visible=1 AND {alias}.size=e.size AND {alias}.mtime=e.mtime')
+    _indexed_tag_match = "e.kind<>'folder' AND " + _indexed_annotation_match.format(alias='t')
+    _indexed_video_match = "e.kind='video' AND " + _indexed_annotation_match.format(alias='v')
 
     def tag_names(self):
         with self._lock:
@@ -669,7 +679,8 @@ class DirectoryIndex:
                 yield row['rel']
             after = rows[-1]['rel']
 
-    def search(self, roots, *, query, excluded=None, scope_root=None, scope_relative='', recursive=True, page=1, page_size=100, file_type='all', tag='', sort='name'):
+    def search(self, roots, *, query, excluded=None, scope_root=None, scope_relative='', recursive=True,
+               page=1, page_size=100, file_type='all', tag='', sort='name', descending=False, field='filename'):
         roots = self._register_roots(roots)
         scope_relative = _relative(scope_relative)
         scope_relative = '' if scope_relative == '.' else scope_relative
@@ -691,8 +702,28 @@ class DirectoryIndex:
                 folders = self._db.execute('SELECT count(*),max(updated) FROM folders f WHERE ' + ' AND '.join(folder_clauses), [rid, *extra_values]).fetchone()
                 count = self._db.execute('SELECT count(*) FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE ' + ' AND '.join(part) + ' AND ' + self._visible_sql(), values).fetchone()[0]
                 coverage.append(dict(root_id=rid, folders=folders[0], items=count, updated_at=folders[1], refreshing=any(key[0] == rid for key in self._jobs)))
-            sql = 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE (' + (' OR '.join(clauses) or '0') + ') AND instr(e.folded,?)>0'
-            result = self._page(sql, params + [query.casefold()], page, page_size, sort=sort,
+            sql = 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE (' + (' OR '.join(clauses) or '0') + ')'
+            if query:
+                folded = query.casefold()
+                text_fields = []
+                if field in ('all', 'filename'):
+                    text_fields.append('instr(e.folded,?)>0')
+                    params.append(folded)
+                if field in ('all', 'tag'):
+                    text_fields.append(f'EXISTS (SELECT 1 FROM file_tags t WHERE {self._indexed_tag_match} AND instr(t.tag,?)>0)')
+                    params.append(folded)
+                metadata_fields = {
+                    'title': "instr(casefold(coalesce(json_extract(v.metadata,'$.title'),'')),?)>0",
+                    'performer': "EXISTS (SELECT 1 FROM json_each(v.metadata,'$.performers') p WHERE instr(casefold(p.value),?)>0)",
+                    'studio': "instr(casefold(coalesce(json_extract(v.metadata,'$.studio'),'')),?)>0",
+                }
+                matches = [match for name, match in metadata_fields.items() if field in ('all', name)]
+                if matches:
+                    text_fields.append(f'EXISTS (SELECT 1 FROM video_details v WHERE {self._indexed_video_match} AND (' +
+                                       ' OR '.join(matches) + '))')
+                    params.extend([folded] * len(matches))
+                sql += ' AND (' + ' OR '.join(text_fields) + ')'
+            result = self._page(sql, params, page, page_size, sort=sort, descending=descending,
                                 file_type=file_type, tag=tag)
             result.update(coverage=coverage, state='ready', refreshing=any(x['refreshing'] for x in coverage), version=None, updated_at=max((x['updated_at'] or 0 for x in coverage), default=0), error=None)
             return result
