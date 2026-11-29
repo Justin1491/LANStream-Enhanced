@@ -112,11 +112,15 @@ def register_plugins(server):
 
     def file_records(index, rows):
         items = [dict(row) for row in rows]
-        tags = index.indexed_file_tags(items, {key: entry[0] for key, entry in g.plugin_roots.items()})
-        for item, names in zip(items, tags):
+        roots = {key: entry[0] for key, entry in g.plugin_roots.items()}
+        tags = index.indexed_file_tags(items, roots)
+        details = index.indexed_video_details(items, roots)
+        for item, names, metadata in zip(items, tags, details):
             item['library_id'] = item.pop('root_id')
             item['name'] = item['rel'].rsplit('/', 1)[-1]
             item['tags'] = names
+            if item['kind'] == 'video':
+                item['metadata'] = metadata or dict(title='', performers=[], studio='')
         return items
 
     @bp.get('/libraries')

@@ -212,7 +212,7 @@ class PluginCatalog:
             else:
                 self.db.execute('DELETE FROM plugin_files WHERE id=?', (previous['id'],))
 
-    def tags_changed(self, root, root_path, relative, physical):
+    def annotations_changed(self, root, root_path, relative, physical):
         row = self._at_path(root, root_path, relative, physical)
         if row:
             self.db.execute('INSERT INTO plugin_changes(file_id,root,kind,new_rel) '

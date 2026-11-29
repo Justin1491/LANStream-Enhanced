@@ -30,21 +30,5 @@
 {% if mode == 'favorites' %}<p class="muted">Favorites keep their original location. Removed or offline items remain here; opening one checks access and availability again.</p>{% endif %}
 <noscript><p class="empty">Enable JavaScript to load paginated listings.</p></noscript>
 </section>
-<dialog id="tagDialog" aria-labelledby="tagDialogTitle">
-  <h2 id="tagDialogTitle">File tags</h2>
-  <p id="tagFileName"></p>
-  <p class="muted">Changes are visible to everyone who can access this file.</p>
-  <div id="assignedTags"></div>
-  <form id="tagForm">
-    <label for="tagName">Add a tag</label>
-    <div class="tag-input">
-      <input id="tagName" type="text" list="savedTagNames" maxlength="64" autocomplete="off" required>
-      <datalist id="savedTagNames"></datalist>
-      <button id="addTag" type="submit">Add</button>
-    </div>
-  </form>
-  <p id="tagStatus" class="muted" role="status"></p>
-  <button id="closeTags" type="button">Done</button>
-</dialog>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='explorer.js') }}" defer></script>{% endblock %}

@@ -24,15 +24,33 @@
 {% if request.endpoint != 'login' %}
 <dialog id="renameDialog" aria-labelledby="renameTitle" aria-describedby="renameHint">
 <form id="renameForm">
-<h2 id="renameTitle">Rename file</h2>
+<h2 id="renameTitle" tabindex="-1">Rename file</h2>
 <p id="renameCurrent"></p>
-<label for="renameName">Filename</label>
-<div class="rename-name"><input id="renameName" type="text" required autocomplete="off"><span id="renameExtension"></span></div>
-<p id="renameHint" class="muted">The extension stays the same. Existing files are never overwritten.</p>
+<div class="file-editor-body">
+  <label for="renameName">Filename</label>
+  <div class="rename-name"><input id="renameName" type="text" required autocomplete="off"><span id="renameExtension"></span></div>
+  <p id="renameHint" class="muted">The extension stays the same. Existing files are never overwritten.</p>
+  <fieldset id="fileEditorFields" hidden>
+    <label for="fileEditorTag">Tags</label>
+    <div id="fileEditorTags" class="file-chips"></div>
+    <div class="file-entry"><input id="fileEditorTag" type="text" list="fileTagSuggestions" maxlength="64" autocomplete="off" placeholder="Find or add a tag"><button id="fileEditorAddTag" type="button">Add</button></div>
+    <section id="fileEditorMetadata">
+      <h3>Metadata</h3>
+      <label for="fileEditorTitle">Title</label>
+      <input id="fileEditorTitle" type="text" maxlength="200" placeholder="Display title">
+      <label for="fileEditorPerformer">Performer(s)</label>
+      <div id="fileEditorPerformers" class="file-chips"></div>
+      <div class="file-entry"><input id="fileEditorPerformer" type="text" maxlength="100" placeholder="Add a performer"><button id="fileEditorAddPerformer" type="button">Add</button></div>
+      <label for="fileEditorStudio">Studio</label>
+      <input id="fileEditorStudio" type="text" maxlength="200" placeholder="Studio name">
+    </section>
+  </fieldset>
+</div>
 <p id="renameStatus" role="status" aria-live="polite"></p>
 <div class="rename-actions"><button id="renameCancel" type="button">Cancel</button><button id="renameSave" type="submit">Save name</button></div>
 </form>
 </dialog>
+<datalist id="fileTagSuggestions"></datalist>
 <script src="{{ url_for('static', filename='rename.js') }}" defer></script>
 {% endif %}
 <script src="{{ url_for('static', filename='thumbnail-cache.js') }}" defer></script>

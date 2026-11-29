@@ -1,8 +1,9 @@
 # LANStream plugin API design
 
 An external script or service connects to LANStream's versioned API. The first
-implementation supports catalog sync and whole-library refresh. Media access and
-reviewable title and performer suggestions are planned additions.
+implementation supports catalog sync and whole-library refresh, including
+manually saved title, performer, and studio metadata. Media access and
+reviewable plugin suggestions are planned additions.
 
 ## Connect a plugin
 
@@ -86,9 +87,10 @@ configuration, and playback control is outside the proposed plugin permission se
 ## Catalog indexing and refresh
 
 LANStream owns the library database. A plugin can build its own index from the
-catalog API, including file IDs, file revisions, relative paths, and tags.
-Catalog access is enough to index those fields. Approved metadata will be
-available through the same catalog when metadata review is added.
+catalog API, including file IDs, file revisions, relative paths, tags, and
+manually entered video metadata. Video records include a `metadata` object
+with `title`, `performers` (a list of names), and `studio`. Catalog access is
+enough to index those fields.
 
 1. Start a full sync. The first catalog page provides a change cursor from
    before the listing began. Follow the paging cursor in stable file ID order
@@ -97,7 +99,7 @@ available through the same catalog when metadata review is added.
 2. Poll for changes. An upsert adds or updates a file record by ID. A removal
    tells the plugin to drop that ID from its index. A rename within the allowed
    scope updates the record, and a move out of scope produces a removal. Tag or
-   approved metadata changes update the index without triggering video analysis
+   saved metadata changes update the index without triggering video analysis
    again. The plugin queues analysis by file ID and video revision.
 3. Save the cursor after applying each page. A worker can replay a page after
    interruption. Bind cursors to the plugin, effective access scope, and
@@ -190,6 +192,6 @@ performer names searchable within the existing library scope.
 3. Add scoped byte-range reads, durable suggestion storage, and the example
    script. Verify that missing media permission, stale revisions, and
    duplicate submissions produce the expected responses.
-4. Add a metadata editor and suggestion review to video details. Verify
+4. Add suggestion review to the video details editor. Verify
    persistence, searchable title and performer credits, and that recurring
    suggestions leave the approved metadata intact.

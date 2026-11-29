@@ -75,6 +75,10 @@ class CleanupRoutes(unittest.TestCase):
         self.index.save_duration(self.root, source.name, fingerprint(source), 42.5)
         self.index.file_tags(self.root, source.name, fingerprint(source),
                              change=('Test tag', True), observed=time.time_ns())
+        details = self.index.file_details(self.root, source.name, fingerprint(source), True)
+        metadata = dict(title='Summer', performers=['Avery Quinn', 'Maya Stone'], studio='Ridgeway Films')
+        self.index.file_details(self.root, source.name, fingerprint(source), True,
+                                change=dict(version=details['version'], metadata=metadata), observed=time.time_ns())
         self.index.set_favorite('alice', self.root, source.name, 'video', source.name, True)
         self.index.set_favorite('bob', self.root, source.name, 'video', source.name, True)
         with patch.dict(self.server.SETTINGS, library_cleanup_enabled='true'):
@@ -90,6 +94,8 @@ class CleanupRoutes(unittest.TestCase):
             self.assertEqual(rows[0]['duration'], 42.5)
             tags = self.client.get('/api/search?tag=test+tag').get_json()['items']
             self.assertEqual([(item['name'], item['tags']) for item in tags], [(target.name, ['Test tag'])])
+            self.assertEqual(self.index.file_details(self.root, target.name, fingerprint(target), True)['metadata'],
+                             metadata)
             for profile in ('alice', 'bob'):
                 favorite = self.index.favorites(profile, [self.root])['items'][0]
                 self.assertEqual(favorite['rel'], target.name)

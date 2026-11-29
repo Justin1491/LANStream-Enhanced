@@ -11,13 +11,9 @@
 @media(max-width:360px){#explorer[data-mode=browse] .explorer-display-controls{grid-template-columns:1fr}}
 
 .item-tags{color:var(--muted);font-size:.75rem;overflow-wrap:anywhere}
-.tag-file{min-height:40px}
+.file-menu{min-width:44px;min-height:44px;padding:0;font-size:1.35rem;line-height:1}
 .grid .item-label{padding-bottom:0}
 .grid .item-actions{position:static;justify-content:flex-end;align-items:center;flex-wrap:wrap;margin-top:8px}
-#tagDialog{width:min(520px,92vw);max-height:85vh;overflow:auto;padding:24px;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px}
-#tagDialog::backdrop{background:#000a}
-#tagFileName,.assigned-tag span{overflow-wrap:anywhere}
-#tagDialog button,#tagName{min-height:42px}
-.assigned-tag,.tag-input{display:flex;align-items:center;gap:8px;margin:8px 0}
-.assigned-tag span,.tag-input input{flex:1;min-width:0}
-#tagName{padding:8px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:7px;font:inherit}
+.explorer-item .item-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.item-folder-link{flex-basis:100%;text-align:right}
+@media(min-width:701px){.details .explorer-item{grid-template-columns:minmax(0,1fr) 92px}.details .item-actions{width:92px}.details-heading.visible{grid-template-columns:minmax(0,1fr) 85px 85px 145px 55px 92px}}

@@ -410,6 +410,34 @@ class ExplorerRoutes(unittest.TestCase):
         self.assertEqual(change(bob, private, 'road trip', False).get_json()['tags'], [])
         self.assertIn('Road Trip', self.client.get('/api/tags').get_json()['tags'])
 
+    def test_file_editor_saves_distinct_metadata_and_tags_with_conflict_check(self):
+        url = '/api/file-details/0/Caf%C3%A9%20Clip%202.mp4'
+        initial = self.client.get(url).get_json()
+        self.assertEqual(initial['metadata'], dict(title='', performers=[], studio=''))
+        edited = dict(title='Café Sessions', performers=['Avery Quinn', 'Jordan Vale'], studio='Ridgeway Films')
+        data = dict(revision=initial['revision'], version=initial['version'], tags=['Travel'], metadata=edited)
+        self.assertEqual(self.client.post(url, json=data).status_code, 403)
+        saved = self.client.post(url, json=data, headers=self.csrf())
+        self.assertEqual(saved.status_code, 200, saved.get_data(as_text=True))
+        self.assertEqual(saved.get_json()['metadata'], edited)
+        self.assertEqual(saved.get_json()['tags'], ['Travel'])
+        self.assertEqual(self.client.get(url).get_json(), saved.get_json())
+        self.assertEqual(self.client.post(url, json=data, headers=self.csrf()).status_code, 409)
+        self.assertTrue((self.root / 'Café Clip 2.mp4').exists())
+        self.assertEqual(self.client.get('/api/file-details/0/Private/Hidden.mp4').status_code, 404)
+        with patch.object(self.server, 'probe_with_saved_duration', return_value={}), \
+             patch.object(self.server.image_scheduler, 'submit'):
+            page = self.client.get('/video/0/Caf%C3%A9%20Clip%202.mp4')
+        self.assertIn('Café Sessions', page.get_data(as_text=True))
+        self.assertIn(b'Avery Quinn', page.data)
+        self.assertIn(b'data-inline-tags', page.data)
+        index = self.server.DirectoryIndex(self.server.directory_index._db_path, self.server.kind_for_suffix)
+        try:
+            with patch.object(self.server, 'directory_index', index):
+                self.assertEqual(self.client.get(url).get_json(), saved.get_json())
+        finally:
+            index.close()
+
     def test_tags_persist_and_do_not_attach_to_same_size_same_mtime_replacement(self):
         self.warm()
         source = self.root / 'Café Clip 2.mp4'

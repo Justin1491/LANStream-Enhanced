@@ -29,6 +29,20 @@ test('Search sends the selected tag and tag sort with the filename query', async
   assert.equal(updated.searchParams.get('tag'), '');
 });
 
+test('video rows expose one file editor action with an encoded file URL', async () => {
+  const item = {name:'Clip #1.mp4',kind:'video',url:'/video',root_index:2,rel:'Folder/Clip #1.mp4',
+    mtime:1,selection_token:'signed',tags:['Travel']};
+  let selected;
+  const e = explorer(undefined, {items:[item]}, {openEditor:item => { selected = item; }});
+  await flush();
+  const actions = e.elements.explorerItems.children[0].children[1].children;
+  assert.equal(actions.length, 2);
+  assert.equal(actions[1]['aria-label'], 'Edit file Clip #1.mp4');
+  actions[1].onclick();
+  assert.equal(selected.details_url, '/api/file-details/2/Folder/Clip%20%231.mp4');
+  assert.equal(selected.selection_token, 'signed');
+});
+
 function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
   const images = [], checks = [], observers = [], requests = [], timers = new Map();
   let now = 0, timerSequence = 0;
@@ -79,6 +93,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
     Object.assign(location, {pathname:target.pathname, search:target.search});
   };
   const window = new EventTarget();
+  if (options.openEditor) window.LANStreamRename = options.openEditor;
   const media = new EventTarget(); media.matches = !!options.mobile;
   window.scrollTo = () => {};
   if (options.thumbnailCache) window.LANStreamThumbnailCache = options.thumbnailCache;

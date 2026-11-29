@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ filename }} · LANStream{% endblock %}
+{% block title %}{{ file_details.metadata.title or filename }} · LANStream{% endblock %}
 {% block content %}
 <a class="back-link" href="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}">← Back to folder</a>
 <div class="detail">
@@ -10,17 +10,31 @@
  {% if poster_ready %}src="{{ url_for('poster', root_index=root_index, relpath=relpath) }}"{% endif %} alt="">
 </div>
 <div class="detail-info">
-<h1>{{ filename }}</h1>
-{% if rename_item %}<button type="button" data-rename-file data-name="{{ rename_item.name }}" data-token="{{ rename_item.selection_token }}">Rename</button>{% endif %}
+<h1 id="detailTitle">{{ file_details.metadata.title or filename }}</h1>
+<p id="detailFilename" class="muted detail-filename"{% if not file_details.metadata.title %} hidden{% endif %}>{{ filename }}</p>
+<div class="video-detail-actions">
+<a class="primary action-link" href="{{ url_for('player', root_index=root_index, relpath=relpath) }}">Play</a>
+<button type="button" data-rename-file data-name="{{ filename }}" data-root-index="{{ root_index }}" data-rel="{{ relpath }}" data-details-url="{{ url_for('file_details_api', root_index=root_index, relpath=relpath) }}"{% if rename_item %} data-token="{{ rename_item.selection_token }}"{% endif %}>Edit file</button>
 {% include 'favorite_button.html' %}
-{% if rename_item %}<button id="deleteFile" type="button" class="danger-action" data-token="{{ rename_item.selection_token }}" data-name="{{ filename }}" data-folder="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}">Delete file</button>
-<p id="deleteStatus" role="status" aria-live="polite"></p>
-<dialog id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteHint">
-<h2 id="deleteTitle">Delete this file?</h2><p id="deleteName"></p>
-<p id="deleteHint">The file will move to recoverable Trash in Library Cleanup. You can restore it there. Disk space is kept until you delete it permanently.</p>
-<p id="deleteDialogStatus" role="status" aria-live="polite"></p>
-<div class="delete-actions"><button id="deleteCancel" type="button">Cancel</button><button id="deleteConfirm" type="button" class="danger-action">Move to Trash</button></div>
-</dialog>{% endif %}
+</div>
+<section id="inlineTags" class="video-details-section" data-inline-tags data-url="{{ url_for('file_tags_api', root_index=root_index, relpath=relpath) }}" data-revision="{{ file_details.revision }}" data-tags='{{ file_details.tags|tojson }}'>
+<h2>Tags</h2>
+<div class="file-chips" id="detailTagChips"></div>
+<form id="detailTagForm" class="file-entry">
+  <input id="detailTagInput" aria-label="Add a tag to this file" placeholder="Find or add a tag" list="fileTagSuggestions" maxlength="64" autocomplete="off" required>
+  <button type="submit">Add</button>
+</form>
+<p id="detailTagStatus" role="status" class="muted"></p>
+</section>
+<section class="video-details-section">
+<h2>Metadata</h2>
+<dl>
+<dt>Performer(s)</dt><dd id="detailPerformers">{{ file_details.metadata.performers|join(', ') or '—' }}</dd>
+<dt>Studio</dt><dd id="detailStudio">{{ file_details.metadata.studio or '—' }}</dd>
+</dl>
+</section>
+<details class="video-details-section">
+<summary>File information</summary>
 <dl>
 <dt>Size</dt><dd>{{ size }}</dd>
 <dt>Runtime</dt><dd>{{ duration_text }}</dd>
@@ -30,7 +44,15 @@
 </dl>
 {% if audios %}<div class="stream-summary"><strong>Audio tracks</strong><span>{{ audios|length }}</span></div>{% endif %}
 {% if subtitles %}<div class="stream-summary"><strong>Subtitle tracks</strong><span>{{ subtitles|length }}</span></div>{% endif %}
-<a class="primary action-link" href="{{ url_for('player', root_index=root_index, relpath=relpath) }}">Play</a>
+</details>
+{% if rename_item %}<button id="deleteFile" type="button" class="danger-action" data-token="{{ rename_item.selection_token }}" data-name="{{ filename }}" data-folder="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}">Delete file</button>
+<p id="deleteStatus" role="status" aria-live="polite"></p>
+<dialog id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteHint">
+<h2 id="deleteTitle">Delete this file?</h2><p id="deleteName"></p>
+<p id="deleteHint">The file will move to recoverable Trash in Library Cleanup. You can restore it there. Disk space is kept until you delete it permanently.</p>
+<p id="deleteDialogStatus" role="status" aria-live="polite"></p>
+<div class="delete-actions"><button id="deleteCancel" type="button">Cancel</button><button id="deleteConfirm" type="button" class="danger-action">Move to Trash</button></div>
+</dialog>{% endif %}
 </div></div>
 {% endblock %}
 {% block scripts %}

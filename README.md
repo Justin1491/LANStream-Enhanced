@@ -46,11 +46,15 @@ Root reordering does not change a Favorite's identity. Missing or renamed items 
 
 ### Shared file tags
 
-Use **Tags** beside a file in Browse, Search, or Favorites. Type a new name or choose a saved tag, then select **Add**. Everyone can reuse the saved tag names. Only people with access to a file can see or change its assignments.
+Use the **⋯** button beside a file in Browse, Search, or Favorites to open **Edit file**. Add or remove tags and select **Save changes**. The same editor handles renaming when Library Cleanup writes are enabled. You can also add or remove tags directly on a video's detail page. Everyone can reuse the saved tag names. Only people with access to a file can see or change its assignments.
 
 In **Search**, choose a tag to narrow results alongside the filename, file type, and search location. **Sort → Tag** in Browse and Search orders files by their first alphabetical tag, with untagged files last. LANStream remembers tag names even after their last assignment is removed.
 
 Tags follow a file when LANStream renames it or restores it from Library Cleanup Trash. Files replaced, moved, or modified outside LANStream can be treated as new files when the index refreshes. LANStream stores tags in `cache/index.sqlite3`.
+
+### Video metadata
+
+Use **Edit file** for a video to set its **Title**, add one or more **Performer(s)**, and record its **Studio**. The title appears on the video detail page alongside the actual filename. LANStream saves these fields in `cache/index.sqlite3` and carries them through in-app renames and Trash restores. Plugins with catalog access can read the fields.
 
 ### Plugin catalog API
 
@@ -161,7 +165,7 @@ The current Dockerfile omits the required `hls_streams.py` module from its appli
 
 Media stays in its original folders. LANStream writes its directory index, Favorites, generated previews, and temporary playback data to its local cache; keep that cache on local storage where possible.
 
-Back up **`config.txt` and the complete `cache/` directory** with the app stopped. Favorites and shared tags live in **`cache/index.sqlite3`**, alongside regenerable directory snapshots. Preserve any SQLite `-wal` and `-shm` companions when copying the database. Deleting the entire cache also deletes Favorites and tags.
+Back up **`config.txt` and the complete `cache/` directory** with the app stopped. Favorites, shared tags, and video metadata live in **`cache/index.sqlite3`**, alongside regenerable directory snapshots. Preserve any SQLite `-wal` and `-shm` companions when copying the database.
 
 Upgrade backups and logs can contain passwords, private media paths, and Favorites. Keep them private. See [backup and recovery](docs/enhanced-guide.md#backup-schema-and-index-recovery) before rebuilding an index or cleaning cached data.
 

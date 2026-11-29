@@ -204,3 +204,46 @@ button.viewer-nav:disabled{opacity:.2;cursor:default}
 
 #renameDialog{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:24px;width:min(520px,92vw);max-height:85vh;overflow:auto}
 #renameDialog::backdrop{background:#000a}#renameCurrent,#renameStatus{overflow-wrap:anywhere}.rename-name{display:flex;gap:8px;align-items:center;margin-top:8px}.rename-name input{min-width:0;flex:1;padding:10px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:6px;font:inherit}.rename-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}.rename-file{margin:4px;min-height:36px}
+#renameDialog form{display:flex;flex-direction:column;max-height:calc(min(85dvh, 800px) - 30px)}
+#renameDialog h2{margin:0;color:var(--text);font-size:1.25rem}
+#renameCurrent{color:var(--muted);margin:5px 0 12px}
+#renameStatus{margin:0;padding-top:8px}
+#renameStatus:empty,#detailTagStatus:empty{display:none}
+.file-editor-body{min-height:0;overflow:auto;padding:2px 2px 4px}
+.file-editor-body label{display:block;font-weight:600;font-size:.86rem}
+#renameHint{margin:6px 0 12px;font-size:.78rem}
+.rename-actions{margin-top:10px;padding-top:10px;border-top:1px solid var(--border)}
+.rename-actions button{min-height:44px}
+#renameSave{background:#306fbd;border-color:#4f8fdc}
+#fileEditorFields{margin:0;padding:0;border:0;min-width:0}
+#fileEditorFields input,.file-entry input{width:100%;min-width:0;min-height:42px;padding:8px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:7px}
+.file-entry{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.file-entry button{min-height:44px}
+.file-chips{display:flex;flex-wrap:wrap;gap:5px;margin:6px 0}
+.file-chips:empty{display:none}
+.file-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;overflow-wrap:anywhere;padding:0 3px 0 8px;background:#213449;border:1px solid #365371;border-radius:6px;color:#dceafd;font-size:.78rem}
+.file-chip button{border:0;background:transparent;width:32px;min-height:34px;padding:0;flex:none;font-size:1.05rem}
+.file-chip button:hover{background:#ffffff14}
+#fileEditorMetadata{display:grid;gap:5px;border-top:1px solid var(--border);margin-top:12px;padding-top:10px}
+#fileEditorMetadata[hidden]{display:none}
+#fileEditorMetadata h3{font-size:.9rem;margin:0 0 2px}
+#fileEditorMetadata label:not(:first-of-type){margin-top:4px}
+#fileEditorPerformers .file-chip{background:var(--surface2);border-color:var(--border);color:var(--text)}
+.detail-info:has(.video-detail-actions) h1{margin:0;line-height:1.2}
+.detail-filename{margin:6px 0 0;overflow-wrap:anywhere}
+.video-detail-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}
+.video-detail-actions .action-link{flex:1;width:auto;margin:0;min-height:44px}
+.video-detail-actions button{min-height:44px}
+.video-detail-actions .favorite-message:empty{display:none}
+.video-details-section{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:9px 0}
+.video-details-section h2{font-size:.9rem;margin:0 0 7px;color:var(--text)}
+.video-details-section dl{margin:0;grid-template-columns:minmax(82px,auto) minmax(0,1fr);font-size:.87rem}
+.video-details-section dd{overflow-wrap:anywhere}
+.video-details-section summary{cursor:pointer;color:var(--muted)}
+.video-details-section[open] dl{margin-top:10px}
+#detailTagStatus{margin:5px 0 0}
+@media(max-width:700px){
+ #renameDialog{position:fixed;inset:auto 0 0;margin:0 auto;width:100%;max-width:100%;max-height:94dvh;border-radius:16px 16px 0 0;padding:15px}
+ #renameDialog form{max-height:calc(94dvh - 30px)}
+ .file-entry input,#fileEditorFields input,.rename-name input{font-size:16px}
+}

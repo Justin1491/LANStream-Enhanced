@@ -33,7 +33,7 @@ from PIL import Image, ImageOps
 import pymupdf
 from werkzeug.exceptions import HTTPException
 from hls_streams import HLSStreams
-from directory_index import DirectoryIndex, FILE_TYPE_KINDS, root_id, tag_revision, _relative
+from directory_index import DirectoryIndex, FILE_TYPE_KINDS, file_fingerprint, root_id, tag_revision, _relative
 from library_trash import Conflict, fingerprint
 from image_scheduler import ImageScheduler
 from automatic_thumbnails import AutomaticThumbnails
@@ -1423,24 +1423,79 @@ def tag_catalog_api():
 def file_tags_api(root_index, relpath):
     if request.method == 'POST':
         explorer_write_check()
-    profile, root, relative, _ = explorer_context(root_index, relpath)
-    source = safe_path(root, relative, profile)
-    if not kind_for_suffix(source.suffix.lower()):
-        abort(404)
-    observed = time.time_ns()
-    try:
-        identity = fingerprint(root / relative)
-    except (OSError, Conflict):
-        abort(404)
+    root, relative, _, identity, observed = annotation_target(root_index, relpath)
     change = None
     if request.method == 'POST':
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or type(data.get('enabled')) is not bool:
             abort(400)
         if data.get('revision') != tag_revision(identity):
-            return jsonify(error='This file changed. Reopen Tags to edit the current file.'), 409
+            return jsonify(error='This file changed. Reload the page to see the current file.'), 409
         change = (normalized_tag(data.get('tag')), data['enabled'])
     return jsonify(directory_index.file_tags(root, relative, identity, change=change, observed=observed))
+
+
+def annotation_target(root_index, relpath):
+    profile, root, relative, _ = explorer_context(root_index, relpath)
+    source = safe_path(root, relative, profile)
+    kind = kind_for_suffix(source.suffix.lower())
+    if not kind:
+        abort(404)
+    observed = time.time_ns()
+    try:
+        identity = fingerprint(root / relative)
+    except (OSError, Conflict):
+        abort(404)
+    return root, relative, kind, identity, observed
+
+
+def metadata_text(value, limit):
+    if not isinstance(value, str) or len(value) > limit or any(
+            unicodedata.category(char) in {'Cc', 'Cs'} for char in value):
+        abort(400)
+    return unicodedata.normalize('NFC', value).strip()
+
+
+def file_detail_change(data, video):
+    if (not isinstance(data, dict) or not isinstance(data.get('version'), str)
+            or not {'tags', 'metadata'} & data.keys() or data.keys() - {'tags', 'metadata', 'version', 'revision'}):
+        abort(400)
+    if 'tags' in data:
+        if not isinstance(data['tags'], list) or len(data['tags']) > 1000:
+            abort(400)
+        data['tags'] = [normalized_tag(tag) for tag in data['tags']]
+    if 'metadata' in data:
+        fields = data['metadata']
+        if not video or not isinstance(fields, dict) or fields.keys() != {'title', 'performers', 'studio'}:
+            abort(400)
+        names = fields['performers']
+        if not isinstance(names, list) or len(names) > 50:
+            abort(400)
+        performers = {}
+        for name in names:
+            clean = metadata_text(name, 100)
+            if clean:
+                performers.setdefault(clean.casefold(), clean)
+        data['metadata'] = dict(title=metadata_text(fields['title'], 200), performers=list(performers.values()),
+                                studio=metadata_text(fields['studio'], 200))
+    return data
+
+
+@app.route('/api/file-details/<int:root_index>/<path:relpath>', methods=['GET', 'POST'])
+def file_details_api(root_index, relpath):
+    if request.method == 'POST':
+        explorer_write_check()
+    root, relative, kind, identity, observed = annotation_target(root_index, relpath)
+    video = kind == 'video'
+    change = None
+    if request.method == 'POST':
+        change = file_detail_change(request.get_json(silent=True), video)
+        if change.get('revision') != tag_revision(identity):
+            return jsonify(error='This file changed. Reopen Edit file to check the current file.'), 409
+    result = directory_index.file_details(root, relative, identity, video, change=change, observed=observed)
+    if result is None:
+        return jsonify(error='Someone updated these details. Reopen Edit file to see the latest values.'), 409
+    return jsonify(result)
 
 
 @app.route('/api/favorites', methods=['GET', 'POST'])
@@ -1763,16 +1818,17 @@ def video_detail(root_index, relpath):
     v = videos[0] if videos else {}
 
     file_stat = source.stat()
+    details = directory_index.file_details(root, relpath, file_fingerprint(file_stat), True)
     rename_item = None
     if cleanup_service.writes_enabled():
         rename_item = dict(name=source.name, selection_token=cleanup_service.selection(active_profile(),
                            dict(root_id=root_id(root), rel=relpath, size=file_stat.st_size,
                                 mtime=file_stat.st_mtime, version=None, duration=None)))
     return render_template(
-        "video.html", rename_item=rename_item,
+        "video.html", rename_item=rename_item, file_details=details,
         root_index=root_index, relpath=relpath, filename=source.name,
         parent_rel=parent_relpath(relpath),
-        size=fmt_size(source.stat().st_size),
+        size=fmt_size(file_stat.st_size),
         duration_text=fmt_duration(duration_seconds(info)),
         width=v.get("width"), height=v.get("height"),
         video_codec=v.get("codec", "unknown"),

@@ -122,6 +122,11 @@ class DirectoryIndex:
                     size INTEGER NOT NULL, mtime REAL NOT NULL, observed INTEGER NOT NULL,
                     visible INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(path,revision,tag));
                 CREATE INDEX IF NOT EXISTS file_tags_directory ON file_tags(directory,path);
+                CREATE TABLE IF NOT EXISTS video_details(
+                    path TEXT NOT NULL, directory TEXT NOT NULL, revision TEXT NOT NULL,
+                    size INTEGER NOT NULL, mtime REAL NOT NULL, observed INTEGER NOT NULL,
+                    visible INTEGER NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY(path,revision));
+                CREATE INDEX IF NOT EXISTS video_details_directory ON video_details(directory,path);
                 UPDATE crawls SET paused=1;
                 UPDATE crawl_frontier SET state='pending' WHERE state='scanning';
                 PRAGMA user_version=1;
@@ -303,8 +308,10 @@ class DirectoryIndex:
                 'SELECT a.rel,a.path,h.fingerprint,h.pending FROM hidden_aliases a '
                 'JOIN hidden_files h ON h.path=a.path WHERE a.root=?', (rid,)).fetchall()
                 if row['rel'].rpartition('/')[0] == directory.casefold()}
-            tagged_paths = {row['path'] for row in self._db.execute(
-                'SELECT DISTINCT path FROM file_tags WHERE directory=?', (_path_key(job['root'], directory),))}
+            physical_directory = _path_key(job['root'], directory)
+            annotated_paths = {row['path'] for row in self._db.execute(
+                'SELECT path FROM file_tags WHERE directory=? UNION SELECT path FROM video_details WHERE directory=?',
+                (physical_directory, physical_directory))}
             catalog_observations = {} if self.plugin_catalog.active else None
             restoring = self.plugin_catalog.restore_paths(rid, directory) if catalog_observations is not None else set()
         target = self._safe_target(job['root'], job['relative'])
@@ -339,8 +346,8 @@ class DirectoryIndex:
                             continue
                         replacements[tombstone['path']] = tombstone['fingerprint']
                     if kind != 'folder':
-                        physical = _path_key(job['root'], relative) if tagged_paths else None
-                        tagged = physical in tagged_paths
+                        physical = _path_key(job['root'], relative) if annotated_paths else None
+                        tagged = physical in annotated_paths
                         restoring_entry = relative in restoring
                         if tagged or restoring_entry:
                             observed = time.time_ns()
@@ -367,8 +374,8 @@ class DirectoryIndex:
                     return
                 with self._db:
                     for physical, revision, observed in observed_tags:
-                        if self._observe_tags(physical, revision, observed):
-                            self._plugin_tags_changed(physical)
+                        if self._observe_annotations(physical, revision, observed):
+                            self._plugin_annotations_changed(physical)
                     for physical, fingerprint in replacements.items():
                         current = self._db.execute('SELECT 1 FROM hidden_files WHERE path=? AND fingerprint=? AND pending=0',
                                                    (physical, fingerprint)).fetchone()
@@ -464,21 +471,24 @@ class DirectoryIndex:
         with self._lock:
             return [row['name'] for row in self._db.execute('SELECT name FROM tags ORDER BY key')]
 
-    def _observe_tags(self, path, revision, observed):
+    def _observe_annotations(self, path, revision, observed):
         # A slower scan may finish after an edit or another scan of an overlapping root.
-        eligible = ('path=? AND observed<=? AND NOT EXISTS '
-                    '(SELECT 1 FROM file_tags newer WHERE newer.path=? AND newer.observed>?)')
         params = (path, observed, path, observed)
-        change = self.plugin_catalog.active and self._db.execute(
-            'SELECT 1 FROM file_tags WHERE ' + eligible + ' AND visible<>(revision=?) LIMIT 1',
-            (*params, revision)).fetchone()
-        self._db.execute('UPDATE file_tags SET visible=(revision=?),observed=? WHERE ' + eligible,
-                         (revision, observed, *params))
-        return bool(change)
+        changed = False
+        for table in ('file_tags', 'video_details'):
+            eligible = ('path=? AND observed<=? AND NOT EXISTS '
+                        f'(SELECT 1 FROM {table} newer WHERE newer.path=? AND newer.observed>?)')
+            if self.plugin_catalog.active and not changed:
+                changed = bool(self._db.execute(
+                    f'SELECT 1 FROM {table} WHERE ' + eligible + ' AND visible<>(revision=?) LIMIT 1',
+                    (*params, revision)).fetchone())
+            self._db.execute(f'UPDATE {table} SET visible=(revision=?),observed=? WHERE ' + eligible,
+                             (revision, observed, *params))
+        return changed
 
-    def _plugin_tags_changed(self, path):
+    def _plugin_annotations_changed(self, path):
         for rid, root_path, alias, _ in self._path_aliases(path):
-            self.plugin_catalog.tags_changed(rid, root_path, alias, path)
+            self.plugin_catalog.annotations_changed(rid, root_path, alias, path)
 
     def file_tags(self, root, relative, fingerprint, *, change=None, observed=None):
         path = _path_key(root, relative)
@@ -497,14 +507,75 @@ class DirectoryIndex:
                 else:
                     changed = self._db.execute('DELETE FROM file_tags WHERE path=? AND revision=? AND tag=?',
                                                (path, revision, key))
-                visibility_changed = self._observe_tags(path, revision, observed)
+                visibility_changed = self._observe_annotations(path, revision, observed)
                 if self.plugin_catalog.active and (changed.rowcount or visibility_changed):
-                    self._plugin_tags_changed(path)
+                    self._plugin_annotations_changed(path)
                     self.plugin_catalog.prune()
-            tags = [row['name'] for row in self._db.execute(
-                'SELECT n.name FROM file_tags t JOIN tags n ON n.key=t.tag '
-                'WHERE t.path=? AND t.revision=? ORDER BY t.tag', (path, revision))]
+            tags = self._file_tag_names(path, revision)
         return dict(tags=tags, revision=revision)
+
+    def _file_tag_names(self, path, revision):
+        return [row['name'] for row in self._db.execute(
+            'SELECT n.name FROM file_tags t JOIN tags n ON n.key=t.tag '
+            'WHERE t.path=? AND t.revision=? ORDER BY t.tag', (path, revision))]
+
+    def _file_details(self, path, revision, video):
+        result = dict(tags=self._file_tag_names(path, revision), revision=revision, metadata=None)
+        if video:
+            row = self._db.execute('SELECT metadata FROM video_details WHERE path=? AND revision=?',
+                                   (path, revision)).fetchone()
+            result['metadata'] = json.loads(row[0]) if row else dict(title='', performers=[], studio='')
+        return dict(result, version=hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest())
+
+    def file_details(self, root, relative, fingerprint, video, *, change=None, observed=None):
+        path = _path_key(root, relative)
+        revision = tag_revision(fingerprint)
+        if change is not None:
+            self._register_roots([root])
+        with self._lock, self._db:
+            current = self._file_details(path, revision, video)
+            if change is None:
+                return current
+            if change['version'] != current['version']:
+                return None
+            if 'tags' in change:
+                extra = {tag.casefold(): tag for tag in change['tags']}
+                existing = {tag.casefold() for tag in current['tags']}
+                self._db.executemany('DELETE FROM file_tags WHERE path=? AND revision=? AND tag=?',
+                                     ((path, revision, key) for key in existing - extra.keys()))
+                for key in extra.keys() - existing:
+                    self._db.execute('INSERT OR IGNORE INTO tags VALUES(?,?)', (key, extra[key]))
+                    self._db.execute('INSERT INTO file_tags VALUES(?,?,?,?,?,?,0,?)',
+                                     (path, os.path.dirname(path), revision, fingerprint['size'],
+                                      fingerprint['mtime'], 0, key))
+            metadata = change.get('metadata', current['metadata'])
+            if metadata != current['metadata']:
+                if any(metadata.values()):
+                    self._db.execute('INSERT OR REPLACE INTO video_details VALUES(?,?,?,?,?,?,0,?)',
+                                     (path, os.path.dirname(path), revision, fingerprint['size'],
+                                      fingerprint['mtime'], 0, json.dumps(metadata)))
+                else:
+                    self._db.execute('DELETE FROM video_details WHERE path=? AND revision=?', (path, revision))
+            visibility_changed = self._observe_annotations(path, revision, observed)
+            updated = self._file_details(path, revision, video)
+            if self.plugin_catalog.active and (updated != current or visibility_changed):
+                self._plugin_annotations_changed(path)
+                self.plugin_catalog.prune()
+            return updated
+
+    def indexed_video_details(self, items, roots):
+        keys = [(_path_key(roots[item['root_id']], item['rel']), item['size'], item['mtime'])
+                if item['kind'] == 'video' else None for item in items]
+        paths = sorted({key[0] for key in keys if key is not None})
+        details = {}
+        if paths:
+            placeholders = ','.join('?' for _ in paths)
+            with self._lock:
+                for row in self._db.execute(
+                    f'SELECT path,size,mtime,metadata FROM video_details WHERE visible=1 AND path IN ({placeholders})',
+                    paths):
+                    details[row['path'], row['size'], row['mtime']] = json.loads(row['metadata'])
+        return [details.get(key) for key in keys]
 
     def indexed_file_tags(self, items, roots):
         keys = [(None if item['kind'] == 'folder' else _path_key(roots[item['root_id']], item['rel']),
@@ -934,12 +1005,13 @@ class DirectoryIndex:
             destination = _path_key(root, renamed_to)
             original_revision, revision = tag_revision(before), tag_revision(fingerprint)
             if physical != destination or original_revision != revision:
-                self._db.execute('UPDATE file_tags SET visible=0 WHERE path=? AND revision<>?',
-                                 (destination, revision))
-                self._db.execute('UPDATE OR REPLACE file_tags SET path=?,directory=?,revision=?,size=?,mtime=?,'
-                                 'visible=1,observed=? WHERE path=? AND revision=?',
-                                 (destination, os.path.dirname(destination), revision, fingerprint['size'],
-                                  fingerprint['mtime'], time.time_ns(), physical, original_revision))
+                for table in ('file_tags', 'video_details'):
+                    self._db.execute(f'UPDATE {table} SET visible=0 WHERE path=? AND revision<>?',
+                                     (destination, revision))
+                    self._db.execute(f'UPDATE OR REPLACE {table} SET path=?,directory=?,revision=?,size=?,mtime=?,'
+                                     'visible=1,observed=? WHERE path=? AND revision=?',
+                                     (destination, os.path.dirname(destination), revision, fingerprint['size'],
+                                      fingerprint['mtime'], time.time_ns(), physical, original_revision))
             tombstone = self._db.execute('SELECT fingerprint FROM hidden_files WHERE path=? AND pending=0', (destination,)).fetchone()
             if tombstone and tombstone['fingerprint'] and json.loads(tombstone['fingerprint']) != fingerprint:
                 self._db.execute('DELETE FROM hidden_aliases WHERE path=?', (destination,))

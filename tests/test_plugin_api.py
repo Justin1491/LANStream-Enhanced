@@ -113,6 +113,14 @@ class PluginCatalogRoutes(unittest.TestCase):
         tagged = self.changes(token, data['next_cursor'])
         self.assertEqual(tagged['changes'][0]['file']['tags'], ['Road Trip'])
         self.assertEqual(tagged['changes'][0]['file']['revision'], new['revision'])
+        identity = fingerprint(self.root / new['rel'])
+        current = self.index.file_details(self.root, new['rel'], identity, True)
+        metadata = dict(title='Road Trip', performers=['Avery Quinn'], studio='Ridgeway Films')
+        self.index.file_details(self.root, new['rel'], identity, True,
+                                change=dict(version=current['version'], metadata=metadata), observed=time.time_ns())
+        updated = self.changes(token, tagged['next_cursor'])['changes'][0]['file']
+        self.assertEqual(updated['metadata'], metadata)
+        self.assertEqual(updated['revision'], new['revision'])
         self.assertTrue(files)
 
     def test_edits_renames_replacements_and_removed_subtrees(self):
