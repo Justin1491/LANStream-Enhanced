@@ -18,10 +18,10 @@ import time
 import uuid
 from pathlib import Path
 
-from directory_index import root_id
+from directory_index import FINGERPRINT_FIELDS, file_fingerprint, root_id
 
 TRASH = '.lanstream-trash'
-FIELDS = ('size', 'mtime', 'mtime_ns', 'ctime_ns', 'ino', 'dev')
+FIELDS = FINGERPRINT_FIELDS
 TERMINAL = ('restored', 'purged')
 
 
@@ -33,7 +33,7 @@ def fingerprint(path):
     info = os.stat(path, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
         raise Conflict('Unsafe file')
-    return dict(zip(FIELDS, (info.st_size, info.st_mtime, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)))
+    return file_fingerprint(info)
 
 
 def _relative(value, empty=False):
@@ -593,7 +593,7 @@ class TrashManager:
             if os.path.normcase(os.path.abspath(Path(other['root']) / other['rel'])) == physical:
                 return
         self.changed(root, row['rel'], False, fingerprint=row['fingerprint'],
-                     **({'restored_duration': row.get('duration')} if restored else {}))
+                     **({'restored_duration': row.get('duration')} if restored else {'purged': True}))
 
     def _reconcile(self, row, root):
         folder = root / TRASH / row['item_id']

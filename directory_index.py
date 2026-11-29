@@ -14,6 +14,8 @@ import stat
 import threading
 import time
 import uuid
+
+from plugin_catalog import PluginCatalog, observation as catalog_observation
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -37,6 +39,17 @@ def is_reserved_path(path):
 
 def _path_key(root, relative):
     return os.path.normcase(os.path.abspath(os.path.join(root, *relative.split('/'))))
+
+
+FINGERPRINT_FIELDS = ('size', 'mtime', 'mtime_ns', 'ctime_ns', 'ino', 'dev')
+
+
+def file_fingerprint(metadata):
+    return {field: getattr(metadata, 'st_' + field) for field in FINGERPRINT_FIELDS}
+
+
+def tag_revision(fingerprint):
+    return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode('ascii')).hexdigest()
 
 
 def _relative(value):
@@ -103,6 +116,12 @@ class DirectoryIndex:
                 CREATE INDEX IF NOT EXISTS favorites_path_lookup ON favorites(root,casefold(rel));
                 CREATE INDEX IF NOT EXISTS metadata_path_lookup ON media_metadata(root,casefold(rel));
                 CREATE INDEX IF NOT EXISTS folders_path_lookup ON folders(root,casefold(directory));
+                CREATE TABLE IF NOT EXISTS tags(key TEXT PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS file_tags(
+                    path TEXT NOT NULL, directory TEXT NOT NULL, revision TEXT NOT NULL,
+                    size INTEGER NOT NULL, mtime REAL NOT NULL, observed INTEGER NOT NULL,
+                    visible INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(path,revision,tag));
+                CREATE INDEX IF NOT EXISTS file_tags_directory ON file_tags(directory,path);
                 UPDATE crawls SET paused=1;
                 UPDATE crawl_frontier SET state='pending' WHERE state='scanning';
                 PRAGMA user_version=1;
@@ -114,6 +133,7 @@ class DirectoryIndex:
                 if 'pending' not in hidden_columns:
                     self._db.execute('ALTER TABLE hidden_files ADD COLUMN pending INTEGER NOT NULL DEFAULT 0')
             self._known_roots = dict(self._db.execute('SELECT root,path FROM index_roots'))
+            self.plugin_catalog = PluginCatalog(self._db)
         except Exception:
             self._db.close()
             raise
@@ -277,12 +297,16 @@ class DirectoryIndex:
             return
         rid, directory = job['key']
         version = uuid.uuid4().hex
-        batch, replacements = [], {}
+        batch, replacements, observed_tags = [], {}, []
         with self._lock:
             hidden = {row['rel']: row for row in self._db.execute(
                 'SELECT a.rel,a.path,h.fingerprint,h.pending FROM hidden_aliases a '
                 'JOIN hidden_files h ON h.path=a.path WHERE a.root=?', (rid,)).fetchall()
                 if row['rel'].rpartition('/')[0] == directory.casefold()}
+            tagged_paths = {row['path'] for row in self._db.execute(
+                'SELECT DISTINCT path FROM file_tags WHERE directory=?', (_path_key(job['root'], directory),))}
+            catalog_observations = {} if self.plugin_catalog.active else None
+            restoring = self.plugin_catalog.restore_paths(rid, directory) if catalog_observations is not None else set()
         target = self._safe_target(job['root'], job['relative'])
         try:
             with os.scandir(target) as entries:
@@ -298,6 +322,8 @@ class DirectoryIndex:
                     if kind is None:
                         continue
                     relative = '/'.join(filter(None, (directory, entry.name)))
+                    catalog_fields = (catalog_observation(metadata)
+                                      if catalog_observations is not None and kind != 'folder' else None)
                     tombstone = hidden.get(relative.casefold())
                     if tombstone:
                         expected = json.loads(tombstone['fingerprint']) if tombstone['fingerprint'] else None
@@ -312,6 +338,24 @@ class DirectoryIndex:
                                 or all(getattr(metadata, 'st_' + field) == value for field, value in expected.items())):
                             continue
                         replacements[tombstone['path']] = tombstone['fingerprint']
+                    if kind != 'folder':
+                        physical = _path_key(job['root'], relative) if tagged_paths else None
+                        tagged = physical in tagged_paths
+                        restoring_entry = relative in restoring
+                        if tagged or restoring_entry:
+                            observed = time.time_ns()
+                            if os.name == 'nt':
+                                try:
+                                    metadata = os.stat(target / entry.name, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    continue
+                                if not stat.S_ISREG(metadata.st_mode) or getattr(metadata, 'st_file_attributes', 0) & 0x400:
+                                    continue
+                            revision = tag_revision(file_fingerprint(metadata))
+                            if tagged:
+                                observed_tags.append((physical, revision, observed))
+                        if catalog_fields is not None:
+                            catalog_observations[relative] = catalog_fields + (revision if restoring_entry else None,)
                     batch.append((rid, directory, version, entry.name, relative, kind, metadata.st_size, metadata.st_mtime, entry.name.casefold()))
                     if len(batch) == 256:
                         self._insert(batch)
@@ -322,6 +366,9 @@ class DirectoryIndex:
                 if job['expired'] or self._closed:
                     return
                 with self._db:
+                    for physical, revision, observed in observed_tags:
+                        if self._observe_tags(physical, revision, observed):
+                            self._plugin_tags_changed(physical)
                     for physical, fingerprint in replacements.items():
                         current = self._db.execute('SELECT 1 FROM hidden_files WHERE path=? AND fingerprint=? AND pending=0',
                                                    (physical, fingerprint)).fetchone()
@@ -332,11 +379,15 @@ class DirectoryIndex:
                     removed = self._db.execute("SELECT e.rel FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE e.root=? AND e.directory=? AND e.kind='folder' AND NOT EXISTS(SELECT 1 FROM entries n WHERE n.root=e.root AND n.directory=e.directory AND n.version=? AND n.name=e.name AND n.kind='folder')", (rid, directory, version)).fetchall()
                     for row in removed:
                         relative, prefix = row['rel'], row['rel'] + '/'
+                        if self.plugin_catalog.active:
+                            self.plugin_catalog.drop_subtree(rid, relative)
                         for table, column in (('entries', 'directory'), ('folders', 'directory'), ('crawl_frontier', 'directory')):
                             self._db.execute(f'DELETE FROM {table} WHERE root=? AND ({column}=? OR substr({column},1,?)=?)', (rid, relative, len(prefix), prefix))
                         for key, pending in self._jobs.items():
                             if key[0] == rid and (key[1] == relative or key[1].startswith(prefix)):
                                 pending['expired'] = True
+                    if self.plugin_catalog.active:
+                        self.plugin_catalog.publish(rid, directory, version, catalog_observations or {})
                     self._db.execute('INSERT OR REPLACE INTO folders VALUES(?,?,?,?)', (rid, directory, version, time.time()))
                     self._db.execute('DELETE FROM entries WHERE root=? AND directory=? AND version<>?', (rid, directory, version))
                 self._errors.pop(job['key'], None)
@@ -379,7 +430,7 @@ class DirectoryIndex:
             params.extend((folded, len(prefix), prefix))
         return clauses, params
 
-    def _page(self, sql, params, page, page_size, sort='name', descending=False, file_type='all', include_duration=False, db=None):
+    def _page(self, sql, params, page, page_size, sort='name', descending=False, file_type='all', include_duration=False, db=None, tag=''):
         db = db or self._db
         page, page_size = max(1, int(page)), min(500, max(1, int(page_size)))
         kinds = FILE_TYPE_KINDS[file_type]
@@ -387,16 +438,87 @@ class DirectoryIndex:
             sql += ' AND e.kind IN (' + ','.join('?' for _ in kinds) + ')'
             params = [*params, *kinds]
         sql += ' AND ' + self._visible_sql()
+        if tag:
+            sql += ' AND EXISTS (SELECT 1 FROM file_tags t WHERE ' + self._indexed_tag_match() + ' AND t.tag=?)'
+            params = [*params, tag]
         field = {'name': 'e.name COLLATE NATURAL_NAME', 'date': 'e.mtime', 'mtime': 'e.mtime', 'size': 'e.size', 'type': 'e.kind', 'duration': 'm.duration'}.get(sort, 'e.name COLLATE NATURAL_NAME')
         total = db.execute('SELECT count(*) ' + sql, params).fetchone()[0]
         page = min(page, max(1, (total + page_size - 1) // page_size))
         unknown = '(m.duration IS NULL),' if sort == 'duration' else ''
+        if sort == 'tag':
+            field = '(SELECT min(t.tag) FROM file_tags t WHERE ' + self._indexed_tag_match() + ')'
+            unknown = f'({field} IS NULL),'
         rows = db.execute('SELECT e.* ' + (self._metadata_columns() if include_duration else '') + sql + f" ORDER BY (e.kind='folder') DESC,{unknown}{field} {'DESC' if descending else 'ASC'},e.name COLLATE BINARY,e.rel,e.root LIMIT ? OFFSET ?", [*params, page_size, (page - 1) * page_size]).fetchall()
         items = [{key: row[key] for key in ('name', 'rel', 'kind', 'size', 'mtime')} | {'root_id': row['root'], 'parent': row['rel'].rpartition('/')[0]} for row in rows]
         if include_duration:
             for item, row in zip(items, rows):
                 item.update(duration=row['duration'], metadata_status=row['metadata_status'])
         return dict(items=items, total=total, page=page, page_size=page_size, pages=(total + page_size - 1) // page_size)
+
+    @staticmethod
+    def _indexed_tag_match():
+        return ("e.kind<>'folder' AND t.path=path_key((SELECT path FROM index_roots WHERE root=e.root),e.rel) "
+                'AND t.visible=1 AND t.size=e.size AND t.mtime=e.mtime')
+
+    def tag_names(self):
+        with self._lock:
+            return [row['name'] for row in self._db.execute('SELECT name FROM tags ORDER BY key')]
+
+    def _observe_tags(self, path, revision, observed):
+        # A slower scan may finish after an edit or another scan of an overlapping root.
+        eligible = ('path=? AND observed<=? AND NOT EXISTS '
+                    '(SELECT 1 FROM file_tags newer WHERE newer.path=? AND newer.observed>?)')
+        params = (path, observed, path, observed)
+        change = self.plugin_catalog.active and self._db.execute(
+            'SELECT 1 FROM file_tags WHERE ' + eligible + ' AND visible<>(revision=?) LIMIT 1',
+            (*params, revision)).fetchone()
+        self._db.execute('UPDATE file_tags SET visible=(revision=?),observed=? WHERE ' + eligible,
+                         (revision, observed, *params))
+        return bool(change)
+
+    def _plugin_tags_changed(self, path):
+        for rid, root_path, alias, _ in self._path_aliases(path):
+            self.plugin_catalog.tags_changed(rid, root_path, alias, path)
+
+    def file_tags(self, root, relative, fingerprint, *, change=None, observed=None):
+        path = _path_key(root, relative)
+        revision = tag_revision(fingerprint)
+        if change is not None:
+            self._register_roots([root])
+        with self._lock, self._db:
+            if change is not None:
+                name, enabled = change
+                key = name.casefold()
+                if enabled:
+                    self._db.execute('INSERT OR IGNORE INTO tags VALUES(?,?)', (key, name))
+                    changed = self._db.execute('INSERT OR IGNORE INTO file_tags VALUES(?,?,?,?,?,?,0,?)',
+                                               (path, os.path.dirname(path), revision, fingerprint['size'],
+                                                fingerprint['mtime'], 0, key))
+                else:
+                    changed = self._db.execute('DELETE FROM file_tags WHERE path=? AND revision=? AND tag=?',
+                                               (path, revision, key))
+                visibility_changed = self._observe_tags(path, revision, observed)
+                if self.plugin_catalog.active and (changed.rowcount or visibility_changed):
+                    self._plugin_tags_changed(path)
+                    self.plugin_catalog.prune()
+            tags = [row['name'] for row in self._db.execute(
+                'SELECT n.name FROM file_tags t JOIN tags n ON n.key=t.tag '
+                'WHERE t.path=? AND t.revision=? ORDER BY t.tag', (path, revision))]
+        return dict(tags=tags, revision=revision)
+
+    def indexed_file_tags(self, items, roots):
+        keys = [(None if item['kind'] == 'folder' else _path_key(roots[item['root_id']], item['rel']),
+                 item['size'], item['mtime']) for item in items]
+        paths = sorted({path for path, _, _ in keys if path is not None})
+        tags = {}
+        if paths:
+            placeholders = ','.join('?' for _ in paths)
+            with self._lock:
+                for row in self._db.execute(
+                    'SELECT t.path,t.size,t.mtime,n.name FROM file_tags t JOIN tags n ON n.key=t.tag '
+                    f'WHERE t.visible=1 AND t.path IN ({placeholders}) ORDER BY t.tag', paths):
+                    tags.setdefault((row['path'], row['size'], row['mtime']), []).append(row['name'])
+        return [tags.get(key, []) for key in keys]
 
     def listing(self, root, relative='', *, page=1, page_size=100, sort='name', descending=False, query='', excluded=(), refresh=False, file_type='all', include_duration=False):
         self._register_roots([root])
@@ -476,7 +598,7 @@ class DirectoryIndex:
                 yield row['rel']
             after = rows[-1]['rel']
 
-    def search(self, roots, *, query, excluded=None, scope_root=None, scope_relative='', recursive=True, page=1, page_size=100, file_type='all'):
+    def search(self, roots, *, query, excluded=None, scope_root=None, scope_relative='', recursive=True, page=1, page_size=100, file_type='all', tag='', sort='name'):
         roots = self._register_roots(roots)
         scope_relative = _relative(scope_relative)
         scope_relative = '' if scope_relative == '.' else scope_relative
@@ -499,7 +621,8 @@ class DirectoryIndex:
                 count = self._db.execute('SELECT count(*) FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE ' + ' AND '.join(part) + ' AND ' + self._visible_sql(), values).fetchone()[0]
                 coverage.append(dict(root_id=rid, folders=folders[0], items=count, updated_at=folders[1], refreshing=any(key[0] == rid for key in self._jobs)))
             sql = 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE (' + (' OR '.join(clauses) or '0') + ') AND instr(e.folded,?)>0'
-            result = self._page(sql, params + [query.casefold()], page, page_size, file_type=file_type)
+            result = self._page(sql, params + [query.casefold()], page, page_size, sort=sort,
+                                file_type=file_type, tag=tag)
             result.update(coverage=coverage, state='ready', refreshing=any(x['refreshing'] for x in coverage), version=None, updated_at=max((x['updated_at'] or 0 for x in coverage), default=0), error=None)
             return result
 
@@ -745,10 +868,12 @@ class DirectoryIndex:
                     job['expired'] = True
         return aliases
 
-    def hide_file(self, root, relative, hidden=True, *, fingerprint=None, pending=False):
+    def hide_file(self, root, relative, hidden=True, *, fingerprint=None, pending=False, purged=False):
         self._register_roots([root])
         relative = _relative(relative)
         physical = _path_key(os.path.abspath(root), relative)
+        original_fingerprint = fingerprint
+        restore_key = tag_revision(fingerprint) if fingerprint is not None else None
         with self._condition, self._db:
             existing = self._db.execute('SELECT fingerprint FROM hidden_files WHERE path=?', (physical,)).fetchone()
             matches = True
@@ -773,12 +898,18 @@ class DirectoryIndex:
                 self._db.execute('DELETE FROM hidden_files WHERE path=?', (physical,))
                 self._db.execute('DELETE FROM hidden_aliases WHERE path=?', (physical,))
             for rid, path, alias, directory in self._invalidate_path(physical):
+                if purged and self.plugin_catalog.active:
+                    self.plugin_catalog.purge(rid, path, alias, physical, restore_key)
                 if hidden:
                     self._db.execute('INSERT OR REPLACE INTO hidden_aliases VALUES(?,?,?)', (rid, alias.casefold(), physical))
+                    if self.plugin_catalog.active:
+                        self.plugin_catalog.hide(rid, path, alias, physical, restore_key, original_fingerprint)
                 elif (rid, directory) in self._jobs:
                     self._jobs[(rid, directory)]['refresh_after'] = True
                 else:
                     self._schedule(Path(path), directory)
+            if self.plugin_catalog.active:
+                self.plugin_catalog.prune()
             self._condition.notify_all()
 
     def rename_file(self, root, relative, renamed_to, *, before, fingerprint):
@@ -798,7 +929,17 @@ class DirectoryIndex:
                     'WHERE root=? AND casefold(rel)=? AND path_key(?,rel)=?', params).fetchall())
                 metadata.extend(self._db.execute('SELECT * FROM media_metadata '
                     'WHERE root=? AND casefold(rel)=? AND path_key(?,rel)=?', params).fetchall())
+                if self.plugin_catalog.active:
+                    self.plugin_catalog.rename(rid, path, alias, physical, name, before)
             destination = _path_key(root, renamed_to)
+            original_revision, revision = tag_revision(before), tag_revision(fingerprint)
+            if physical != destination or original_revision != revision:
+                self._db.execute('UPDATE file_tags SET visible=0 WHERE path=? AND revision<>?',
+                                 (destination, revision))
+                self._db.execute('UPDATE OR REPLACE file_tags SET path=?,directory=?,revision=?,size=?,mtime=?,'
+                                 'visible=1,observed=? WHERE path=? AND revision=?',
+                                 (destination, os.path.dirname(destination), revision, fingerprint['size'],
+                                  fingerprint['mtime'], time.time_ns(), physical, original_revision))
             tombstone = self._db.execute('SELECT fingerprint FROM hidden_files WHERE path=? AND pending=0', (destination,)).fetchone()
             if tombstone and tombstone['fingerprint'] and json.loads(tombstone['fingerprint']) != fingerprint:
                 self._db.execute('DELETE FROM hidden_aliases WHERE path=?', (destination,))
@@ -826,6 +967,8 @@ class DirectoryIndex:
                     self._jobs[(rid, directory)]['refresh_after'] = True
                 else:
                     self._schedule(Path(path), directory)
+            if self.plugin_catalog.active:
+                self.plugin_catalog.prune()
             self._condition.notify_all()
 
     def set_favorite(self, profile_id, root, relative, kind, name, enabled):
@@ -903,14 +1046,14 @@ class DirectoryIndex:
                     self.crawl_start(identity[0], root, excluded=excluded)
             self._automatic_libraries = configured
 
-    def crawl_start(self, profile_id, root, relative='', excluded=()):
+    def crawl_start(self, profile_id, root, relative='', excluded=(), *, refresh=False):
         relative = _relative(relative)
         rid = root_id(root)
         with self._condition, self._db:
             previous = self._db.execute('SELECT relative,excluded FROM crawls WHERE profile=? AND root=?', (str(profile_id), rid)).fetchone()
             exclusions = json.dumps([str(value) for value in excluded])
             unfinished = self._db.execute("SELECT 1 FROM crawl_frontier WHERE profile=? AND root=? AND state IN ('pending','scanning') LIMIT 1", (str(profile_id), rid)).fetchone()
-            if previous and (previous['relative'] != relative or previous['excluded'] != exclusions or not unfinished):
+            if refresh or (previous and (previous['relative'] != relative or previous['excluded'] != exclusions or not unfinished)):
                 self._db.execute('DELETE FROM crawl_frontier WHERE profile=? AND root=?', (str(profile_id), rid))
                 self._db.execute('UPDATE folders SET updated=0 WHERE root=? AND (directory=? OR substr(directory,1,?)=?)', (rid, relative, len(relative) + 1 if relative else 0, relative + '/' if relative else ''))
             self._db.execute('INSERT OR REPLACE INTO crawls VALUES(?,?,?,?,?,0)', (str(profile_id), rid, os.path.abspath(root), relative, exclusions))
@@ -918,6 +1061,13 @@ class DirectoryIndex:
             self._db.execute("INSERT OR IGNORE INTO crawl_frontier VALUES(?,?,?,'pending')", (str(profile_id), rid, relative))
         self._crawl_wake.set()
         return self.crawl_status(profile_id, [root])[0]
+
+    def plugin_refresh(self, profile, root):
+        with self._condition:
+            statuses = self.crawl_status(profile['id'], [root])
+            if statuses and (statuses[0]['paused'] or statuses[0]['running']):
+                return statuses[0]
+            return self.crawl_start(profile['id'], root, excluded=profile['excluded'], refresh=True)
 
     def crawl_pause(self, profile_id, root, paused=True):
         with self._lock, self._db:

@@ -15,8 +15,22 @@ test('Details shows saved durations without wrapping hours or inventing missing 
   assert.deepEqual(durations, ['25:01:01', '—']);
 });
 
+test('Search sends the selected tag and tag sort with the filename query', async () => {
+  const e = explorer(undefined, {}, {mode:'search', search:'?q=clip&sort=tag&tag=Road+Trip', tags:true});
+  await flush();
+  assert.equal(e.elements.explorerTag.value, 'Road Trip');
+  assert.equal(e.elements.explorerSort.value, 'tag');
+  const search = new URL(e.requests.find(url => url.startsWith('/api/browse/')), 'http://fixture');
+  assert.deepEqual(['q', 'sort', 'tag'].map(key => search.searchParams.get(key)), ['clip', 'tag', 'Road Trip']);
+  e.elements.explorerTag.value = '';
+  e.elements.explorerTag.onchange();
+  await flush();
+  const updated = new URL(e.requests.at(-1), 'http://fixture');
+  assert.equal(updated.searchParams.get('tag'), '');
+});
+
 function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
-  const images = [], checks = [], observers = [], timers = new Map();
+  const images = [], checks = [], observers = [], requests = [], timers = new Map();
   let now = 0, timerSequence = 0;
   class Element extends EventTarget {
     constructor(tag) {
@@ -34,7 +48,10 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
         child.parent = this; this.children.push(child);
       }
     }
-    replaceChildren(fragment) { this.children = fragment.children; }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this.append(...nodes.flatMap(node => node.tagName === 'fragment' ? node.children : [node]));
+    }
     setAttribute(name, value) { this[name] = value; }
     removeAttribute(name) { delete this[name]; }
     querySelector(tag) { return this.children.find(child => child.tagName === tag); }
@@ -50,6 +67,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
   if (options.mode) elements.explorer.dataset.mode = options.mode;
   if (options.mode === 'favorites') for (const id of ['favoritesEmpty', 'favoritesEmptyTitle', 'favoritesEmptyDescription', 'favoritesBrowse', 'clearFavoriteFilter', 'explorerPagination']) elements[id] = new Element('div');
   if (options.mode === 'search') for (const id of ['searchContextLabel', 'searchContextLocation', 'searchContextDetails', 'searchScope']) elements[id] = new Element('div');
+  if (options.tags) elements.explorerTag = new Element('select');
   if (options.tools) elements.explorerTools = new Element('details');
   if (automaticIndexing !== undefined) {
     elements.explorer.dataset.automaticIndexing = String(automaticIndexing);
@@ -88,6 +106,8 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
       disconnect() {}
     },
     fetch: async (url, options) => {
+      requests.push(url);
+      if (url === '/api/tags') return {ok:true, json:async () => ({tags:['Road Trip']})};
       if (url === '/api/favorites' && options.method === 'POST') {
         const data = JSON.parse(options.body);
         resultOverrides.items = (resultOverrides.items || []).filter(item => item.rel !== data.rel);
@@ -107,7 +127,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
           size:10, thumb_url:`/thumbnail/${page}/${i}`, ready_url:`/ready/${page}/${i}`})), ...resultOverrides})};
     },
   });
-  return {elements, images, checks, observers, timers, window, media,
+  return {elements, images, checks, observers, requests, timers, window, media,
     async advance(milliseconds) {
       const end = now + milliseconds;
       while (true) {

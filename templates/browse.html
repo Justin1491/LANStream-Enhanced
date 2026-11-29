@@ -5,12 +5,13 @@
 <a class="back-link" href="{{ up_url }}">← {{ 'Up one level' if mode == 'browse' else 'Media roots' }}</a>
 {% if crumbs|length > 1 %}<nav class="crumbs" aria-label="Folder path">{% for crumb in crumbs %}<a href="{{ crumb.url }}">{{ crumb.name }}</a>{% if not loop.last %}<span>/</span>{% endif %}{% endfor %}</nav>{% endif %}
 <section id="explorer" data-api="{{ api_url }}" data-mode="{{ mode }}" data-root="{{ root_index if root_index is not none else '' }}" data-relative="{{ relpath }}" data-automatic-indexing="{{ 'true' if automatic_indexing else 'false' }}">
-<div class="explorer-heading"><h1>{{ 'Favorites' if mode == 'favorites' else 'Search filenames' if mode == 'search' else crumbs[-1].name }}</h1></div>
+<div class="explorer-heading"><h1>{{ 'Favorites' if mode == 'favorites' else 'Search' if mode == 'search' else crumbs[-1].name }}</h1></div>
 <div class="explorer-toolbar">
 {% if mode != 'favorites' %}<label class="explorer-query">{{ 'Filename contains' if mode == 'search' else 'Filter entire folder' }}<input id="explorerQuery" type="search" autocomplete="off" maxlength="500" placeholder="Any part of a filename"></label>{% endif %}
 <label class="file-type-control">File type<select id="fileType"><option value="all">All</option><option value="videos">Videos</option><option value="pictures">Pictures</option><option value="documents">Documents</option></select></label>
 {% if mode == 'search' %}<label>Search scope<select id="searchScope"><option value="all">All indexed roots</option><option value="subtree">Current subtree</option><option value="folder">Current folder</option></select></label>{% endif %}
-{% if mode == 'browse' %}<label class="sort-control">Sort<select id="explorerSort"><option value="name">Name</option><option value="date">Modified</option><option value="size">Size</option><option value="duration">Duration</option><option value="type">Type</option></select></label>{% endif %}
+{% if mode == 'search' %}<label><span id="explorerTagLabel">Tag</span><select id="explorerTag" aria-labelledby="explorerTagLabel"><option value="">All tags</option></select></label>{% endif %}
+{% if mode != 'favorites' %}<label class="sort-control"><span id="explorerSortLabel">Sort</span><select id="explorerSort" aria-labelledby="explorerSortLabel"><option value="name">Name</option><option value="tag">Tag</option>{% if mode == 'browse' %}<option value="date">Modified</option><option value="size">Size</option><option value="duration">Duration</option><option value="type">Type</option>{% endif %}</select></label>{% endif %}
 <div class="explorer-display-controls">
 <div class="view-controls" role="group" aria-label="View"><button type="button" data-view="list" aria-pressed="false">List</button><button type="button" data-view="grid" aria-pressed="false">Grid</button><button type="button" data-view="details" aria-pressed="false">Details</button></div>
 {% if mode == 'browse' %}<details class="explorer-tools" id="explorerTools" open><summary>More tools</summary><div class="explorer-tool-actions"><button id="sortDirection" type="button" aria-label="Toggle sort direction">Ascending</button><button id="refreshFolder" type="button">Refresh folder</button><button id="prepareThumbnails" type="button">Prepare thumbnails</button><button id="stopThumbnails" type="button" hidden>Stop preparation</button><a href="{{ url_for('cleanup.page', root=root_index, relative=relpath, scope='subtree') }}">Open in Library Cleanup</a></div></details>{% endif %}
@@ -29,5 +30,21 @@
 {% if mode == 'favorites' %}<p class="muted">Favorites keep their original location. Removed or offline items remain here; opening one checks access and availability again.</p>{% endif %}
 <noscript><p class="empty">Enable JavaScript to load paginated listings.</p></noscript>
 </section>
+<dialog id="tagDialog" aria-labelledby="tagDialogTitle">
+  <h2 id="tagDialogTitle">File tags</h2>
+  <p id="tagFileName"></p>
+  <p class="muted">Changes are visible to everyone who can access this file.</p>
+  <div id="assignedTags"></div>
+  <form id="tagForm">
+    <label for="tagName">Add a tag</label>
+    <div class="tag-input">
+      <input id="tagName" type="text" list="savedTagNames" maxlength="64" autocomplete="off" required>
+      <datalist id="savedTagNames"></datalist>
+      <button id="addTag" type="submit">Add</button>
+    </div>
+  </form>
+  <p id="tagStatus" class="muted" role="status"></p>
+  <button id="closeTags" type="button">Done</button>
+</dialog>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', filename='explorer.js') }}" defer></script>{% endblock %}

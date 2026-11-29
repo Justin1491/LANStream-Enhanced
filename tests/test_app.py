@@ -376,6 +376,67 @@ class ExplorerRoutes(unittest.TestCase):
         self.assertNotIn(str(self.root), str(results))
         self.assertEqual(self.client.get('/api/browse/0/Private').status_code, 404)
 
+    def test_shared_tags_search_sort_and_access(self):
+        self.warm()
+        bob = self.server.app.test_client()
+        bob.post('/login', data={'password': 'bob'})
+        bob.get('/api/browse/0/Private')
+        self.assertTrue(self.server.directory_index.wait_for_idle())
+        clip = '/api/tags/0/Caf%C3%A9%20Clip%2010.mp4'
+        private = '/api/tags/0/Private/Hidden.mp4'
+
+        def change(client, url, tag, enabled=True):
+            revision = client.get(url).get_json()['revision']
+            return client.post(url, headers=self.csrf(client),
+                               json=dict(tag=tag, enabled=enabled, revision=revision))
+
+        self.assertEqual(self.client.post(clip, json={}).status_code, 403)
+        self.assertEqual(change(self.client, clip, '   ').status_code, 400)
+        self.assertEqual(change(self.client, clip, '  Road   Trip ').status_code, 200)
+        self.assertEqual(change(bob, clip, 'ROAD TRIP').get_json()['tags'], ['Road Trip'])
+        self.assertEqual(change(bob, private, 'Road Trip').status_code, 200)
+        self.assertEqual(self.client.get(private).status_code, 404)
+        self.assertEqual(self.client.post(private, headers=self.csrf(), json={}).status_code, 404)
+        self.assertIn('Road Trip', self.client.get('/api/tags').get_json()['tags'])
+        self.assertEqual(bob.get('/api/search?tag=road+trip').get_json()['total'], 2)
+        result = self.client.get('/api/search?tag=road+trip&q=caf%C3%A9').get_json()
+        self.assertEqual([(item['name'], item['tags']) for item in result['items']],
+                         [('Café Clip 10.mp4', ['Road Trip'])])
+        for endpoint in ('/api/browse/0/?sort=tag', '/api/search?sort=tag'):
+            result = self.client.get(endpoint).get_json()
+            self.assertEqual(result['items'][0]['name'], 'Café Clip 10.mp4')
+        self.assertEqual(change(bob, clip, 'road trip', False).get_json()['tags'], [])
+        self.assertEqual(self.client.get('/api/search?tag=road+trip').get_json()['total'], 0)
+        self.assertEqual(change(bob, private, 'road trip', False).get_json()['tags'], [])
+        self.assertIn('Road Trip', self.client.get('/api/tags').get_json()['tags'])
+
+    def test_tags_persist_and_do_not_attach_to_same_size_same_mtime_replacement(self):
+        self.warm()
+        source = self.root / 'Café Clip 2.mp4'
+        url = '/api/tags/0/Caf%C3%A9%20Clip%202.mp4'
+        revision = self.client.get(url).get_json()['revision']
+        data = dict(tag='Keep', enabled=True, revision=revision)
+        self.assertEqual(self.client.post(url, headers=self.csrf(), json=data).status_code, 200)
+        original = self.server.directory_index
+        reopened = self.server.DirectoryIndex(original._db_path, self.server.kind_for_suffix)
+        try:
+            with patch.object(self.server, 'directory_index', reopened):
+                self.assertEqual(self.client.get(url).get_json()['tags'], ['Keep'])
+                self.assertEqual(self.client.get('/api/search?tag=keep').get_json()['total'], 1)
+        finally:
+            reopened.close()
+
+        saved = source.stat()
+        replacement = self.root / 'replacement.mp4'
+        replacement.write_bytes(b'abcdefghij')
+        os.utime(replacement, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        replacement.replace(source)
+        self.assertEqual(self.client.post(url, headers=self.csrf(), json=data).status_code, 409)
+        self.assertEqual(self.client.get(url).get_json()['tags'], [])
+        self.assertEqual(self.client.post('/api/refresh/0/', headers=self.csrf()).status_code, 200)
+        self.assertTrue(original.wait_for_idle())
+        self.assertEqual(self.client.get('/api/search?tag=keep').get_json()['total'], 0)
+
     def test_search_scope_context_names_authorized_location_without_server_paths(self):
         response = self.client.get('/api/search?scope=folder&root=0&relative=Albums/Nature')
         self.assertEqual(response.status_code, 200)

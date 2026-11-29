@@ -298,7 +298,7 @@ Use **Install Enhanced.cmd** only for a first installation. See the
 for custom folders, backup space, recovery behavior and limits.
 
 The database is **cache/index.sqlite3**, schema version 1, using SQLite WAL.
-It contains regenerable snapshots/frontiers and durable favorites. Preserve
+It contains regenerable snapshots/frontiers, durable Favorites, and shared file tags. Preserve
 config.txt and the complete cache directory when upgrading. Stop the enhanced
 process before copying its database, including any `-wal` and `-shm` companions.
 Never delete the entire cache as a thumbnail cleanup operation.
@@ -311,7 +311,7 @@ Offline failures retain data. Unknown schema versions or corrupt databases
 fail closed rather than silently deleting favorites. Restore a known-good
 database backup first. If none exists, stop Enhanced, move index.sqlite3 and its
 WAL/SHM companions together into a dated backup directory, then restart to
-create a clean index. This last resort loses access to favorites in that old
+create a clean index. This last resort loses access to Favorites and shared tags in that old
 database unless it is later recovered; preserve the backup for recovery.
 
 ## Reproducible tests and benchmarks

@@ -5,6 +5,9 @@
   const items = document.getElementById('explorerItems'), status = document.getElementById('explorerStatus');
   const query = document.getElementById('explorerQuery'), sort = document.getElementById('explorerSort');
   const fileType = document.getElementById('fileType');
+  const tagFilter = document.getElementById('explorerTag'), tagDialog = document.getElementById('tagDialog');
+  const tagForm = document.getElementById('tagForm'), tagName = document.getElementById('tagName');
+  const assignedTags = document.getElementById('assignedTags'), tagStatus = document.getElementById('tagStatus');
   const scope = document.getElementById('searchScope'), direction = document.getElementById('sortDirection');
   const density = document.getElementById('gridDensity'), previous = document.getElementById('previousPage'), next = document.getElementById('nextPage');
   const csrf = document.querySelector('meta[name="lanstream-csrf"]').content;
@@ -15,6 +18,7 @@
     toolsLayout(); mobile.addEventListener('change', toolsLayout);
   }
   let controller, polling, debounce, sequence = 0, observer, stopped = false, state = {};
+  let tagCatalog = [], tagCatalogError = false, tagEditor, savingTag = false;
   let thumbnailImages = new Map(), thumbnailWork, viewMode;
   function resetThumbnails() {
     if (thumbnailWork) thumbnailWork.controller.abort();
@@ -24,6 +28,10 @@
   function restore() {
     const params = new URLSearchParams(location.search);
     state = {page: Number(params.get('page')) || 1, q: params.get('q') || '', sort: params.get('sort') || 'name', direction: params.get('direction') || 'asc', scope: params.get('scope') || 'all', root: params.get('root') || explorer.dataset.root || '0', relative: params.get('relative') || explorer.dataset.relative, file_type: params.get('file_type') || 'all'};
+    if (tagFilter) {
+      state.tag = params.get('tag') || '';
+      showTagFilter();
+    }
     fileType.value = state.file_type;
     if (!fileType.value) fileType.value = state.file_type = 'all';
     if (query) query.value = state.q;
@@ -72,6 +80,109 @@
       throw Error(result.error || (response.status === 401 ? 'Sign in again to continue.' : 'Action failed. The item may be missing or access may have changed.'));
     }
     return response.json();
+  }
+  function tagOptions(names) {
+    return names.map(name => {
+      const option = element('option', '', name);
+      option.value = name;
+      return option;
+    });
+  }
+  function showTagFilter() {
+    if (!tagFilter) return;
+    const all = element('option', '', tagCatalogError ? 'Tag list unavailable' : 'All tags');
+    all.value = '';
+    const names = state.tag && !tagCatalog.includes(state.tag) ? [state.tag, ...tagCatalog] : tagCatalog;
+    tagFilter.replaceChildren();
+    tagFilter.append(all, ...tagOptions(names));
+    tagFilter.value = state.tag;
+  }
+  async function loadTagCatalog() {
+    try {
+      const response = await fetch('/api/tags', {cache:'no-store'});
+      if (!response.ok) throw Error();
+      tagCatalog = (await response.json()).tags;
+      tagCatalogError = false;
+    } catch (_) { tagCatalogError = true; }
+    showTagFilter();
+    const suggestions = document.getElementById('savedTagNames');
+    if (suggestions) {
+      suggestions.replaceChildren(...tagOptions(tagCatalog));
+    }
+  }
+  function renderFileTags(tags) {
+    assignedTags.replaceChildren();
+    if (!tags.length) assignedTags.append(element('p', 'muted', 'This file has no tags.'));
+    for (const name of tags) {
+      const row = element('div', 'assigned-tag');
+      const remove = element('button', '', 'Remove'); remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove tag ' + name);
+      remove.onclick = () => saveFileTag(name, false);
+      row.append(element('span', '', name), remove);
+      assignedTags.append(row);
+    }
+  }
+  async function openTags(button, item) {
+    const editor = {button, url: button.dataset.tagUrl};
+    tagEditor = editor;
+    document.getElementById('tagFileName').textContent = item.name;
+    assignedTags.replaceChildren();
+    tagName.value = '';
+    tagForm.hidden = true;
+    tagStatus.textContent = 'Loading tags…';
+    tagDialog.showModal();
+    loadTagCatalog();
+    try {
+      const response = await fetch(editor.url, {cache:'no-store'});
+      if (!response.ok) throw Error(response.status === 401 ? 'Sign in again to edit tags.' : 'This file is unavailable.');
+      const result = await response.json();
+      if (tagEditor !== editor) return;
+      editor.revision = result.revision;
+      renderFileTags(result.tags);
+      tagStatus.textContent = '';
+      tagForm.hidden = false;
+      tagName.focus();
+    } catch (error) { if (tagEditor === editor) tagStatus.textContent = error.message; }
+  }
+  async function saveFileTag(name, enabled) {
+    if (savingTag || !tagEditor?.revision) return;
+    if (!name.trim()) {
+      tagStatus.textContent = 'Enter a tag name.';
+      tagName.focus();
+      return;
+    }
+    const {url, revision} = tagEditor;
+    savingTag = true;
+    const addTag = document.getElementById('addTag');
+    const controls = [tagName, addTag, ...assignedTags.querySelectorAll('button')];
+    controls.forEach(control => { control.disabled = true; });
+    tagStatus.textContent = 'Saving…';
+    try {
+      const result = await write(url, {tag:name, enabled, revision});
+      renderFileTags(result.tags);
+      if (enabled) tagName.value = '';
+      tagStatus.textContent = 'Tags saved.';
+      loadTagCatalog();
+      load(false);
+    } catch (error) { tagStatus.textContent = error.message; }
+    finally {
+      savingTag = false;
+      controls.forEach(control => { control.disabled = false; });
+      tagName.focus();
+    }
+  }
+  if (tagDialog) {
+    tagForm.onsubmit = event => { event.preventDefault(); saveFileTag(tagName.value, true); };
+    document.getElementById('closeTags').onclick = () => { if (!savingTag) tagDialog.close(); };
+    tagDialog.addEventListener('cancel', event => { if (savingTag) event.preventDefault(); });
+    tagDialog.addEventListener('close', () => {
+      const editor = tagEditor;
+      tagEditor = undefined;
+      if (!editor) return;
+      const button = editor.button.isConnected ? editor.button
+        : [...items.querySelectorAll('[data-tag-url]')].find(item => item.dataset.tagUrl === editor.url);
+      (button || query || fileType).focus();
+    });
   }
   function render(result) {
     if (state.page !== result.page) {
@@ -156,6 +267,7 @@
       }
       const label = element('div', 'item-label'); label.append(element('span', 'item-name', item.name));
       if (explorer.dataset.mode !== 'browse') label.append(element('span', 'item-location', item.location));
+      if (item.tags?.length) label.append(element('span', 'item-tags', item.tags.join(' · ')));
       const modified = item.mtime == null ? '—' : new Date(item.mtime * 1000).toLocaleString();
       if (explorer.dataset.mode === 'favorites' && item.kind === 'video') {
         const metadata = element('dl', 'item-favorite-meta');
@@ -175,6 +287,12 @@
       if (item.selection_token && item.kind !== 'folder') {
         const rename = element('button', 'rename-file', 'Rename'); rename.type = 'button'; rename.setAttribute('aria-label', 'Rename ' + item.name);
         rename.onclick = () => window.LANStreamRename(item, () => load(false)); actions.append(rename);
+      }
+      if (tagDialog && item.kind !== 'folder' && item.mtime != null) {
+        const tags = element('button', 'tag-file', 'Tags'); tags.type = 'button';
+        tags.setAttribute('aria-label', 'Edit tags for ' + item.name);
+        tags.dataset.tagUrl = '/api/tags/' + item.root_index + '/' + item.rel.split('/').map(encodeURIComponent).join('/');
+        tags.onclick = () => openTags(tags, item); actions.append(tags);
       }
       if (explorer.dataset.mode !== 'browse') { const folder = element('a', 'item-folder-link', 'Open folder'); folder.href = item.folder_url; actions.append(folder); }
       row.append(actions); fragment.append(row);
@@ -230,6 +348,10 @@
   function changed() { state.page = 1; load(); }
   if (query) query.oninput = () => { clearTimeout(debounce); state.q = query.value; debounce = setTimeout(changed, 250); };
   if (sort) sort.onchange = () => { state.sort = sort.value; changed(); };
+  if (tagFilter) {
+    tagFilter.onchange = () => { state.tag = tagFilter.value; changed(); };
+    loadTagCatalog();
+  }
   fileType.onchange = () => { state.file_type = fileType.value; changed(); };
   const clearFavoriteFilter = document.getElementById('clearFavoriteFilter');
   if (clearFavoriteFilter) clearFavoriteFilter.onclick = () => { state.file_type = fileType.value = 'all'; changed(); };

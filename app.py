@@ -15,6 +15,7 @@ import threading
 import time
 import io
 import math
+import unicodedata
 import zipfile
 from collections import OrderedDict
 from concurrent.futures import Future
@@ -32,7 +33,8 @@ from PIL import Image, ImageOps
 import pymupdf
 from werkzeug.exceptions import HTTPException
 from hls_streams import HLSStreams
-from directory_index import DirectoryIndex, FILE_TYPE_KINDS, root_id, _relative
+from directory_index import DirectoryIndex, FILE_TYPE_KINDS, root_id, tag_revision, _relative
+from library_trash import Conflict, fingerprint
 from image_scheduler import ImageScheduler
 from automatic_thumbnails import AutomaticThumbnails
 from system_status import StorageStatus, UpdateStatus
@@ -1142,7 +1144,7 @@ def quest_https_redirect():
 def password_gate():
     if request.path.startswith('/api/') and '//' in request.path:
         abort(403)
-    if request.endpoint in {"login", "static"}:
+    if request.endpoint in {"login", "static"} or request.blueprint == 'plugins':
         return
 
     if not authentication_required():
@@ -1161,7 +1163,7 @@ def record_lanstream_activity():
     polling = {'settings_api', 'prepare_thumbnails_api', 'indexing_api',
                'transcoder_status_api', 'legacy_hardware_status', 'image_ready',
                'cleanup.job', 'cleanup.durations'}
-    if (request.endpoint and request.endpoint != 'static' and request.endpoint != 'activity_api'
+    if (request.blueprint != 'plugins' and request.endpoint and request.endpoint != 'static' and request.endpoint != 'activity_api'
             and not (request.method == 'GET' and (request.endpoint in polling
                      or request.headers.get('X-LANStream-Poll') == '1'))):
         automatic_thumbnails.touch()
@@ -1237,14 +1239,14 @@ def thumbnail_session_scope():
     return hashlib.sha256(json.dumps(identity, default=str).encode('utf-8')).hexdigest()
 
 
-def explorer_context(root_index, relative=''):
+def explorer_context(root_index, relative='', *, profile=None):
     # Cached metadata must be authorized without waiting for a network filesystem.
     try:
         relative = _relative(relative)
     except ValueError:
         abort(403)
     relative = '' if relative == '.' else relative
-    profile = active_profile()
+    profile = active_profile() if profile is None else profile
     if not profile or root_index < 0 or root_index >= len(profile['roots']):
         abort(404)
     root = profile['roots'][root_index]
@@ -1299,13 +1301,14 @@ def explorer_items(result):
     result['thumbnail_scope'] = thumbnail_session_scope()
     profile, roots, excluded, indexes = explorer_roots()
     flags = directory_index.favorite_flags(profile['id'], result['items']) if profile else []
+    tags = directory_index.indexed_file_tags(result['items'], {root_id(root): root for root in roots})
     routes = dict(folder='browse', video='video_detail', image='image_viewer',
                   pdf='document_viewer', comic='document_viewer', text='text_viewer')
     for number, item in enumerate(result['items']):
         index = indexes[item['root_id']]
         root = profile['roots'][index]
         item.update(root_index=index, root_label=root_label(root, index),
-                    favorite=flags[number],
+                    favorite=flags[number], tags=tags[number],
                     url=url_for(routes[item['kind']], root_index=index, relpath=item['rel']),
                     folder_url=url_for('browse', root_index=index, relpath=item['parent']),
                     location='/'.join(filter(None, (root_label(root, index), item['parent']))))
@@ -1388,13 +1391,56 @@ def search_api():
             abort(400)
         _, scope_root, scope_relative, _ = explorer_context(index, request.args.get('relative', ''))
         recursive = scope == 'subtree'
-    result = directory_index.search(roots, query=request.args.get('q', '')[:500],
+    tag = request.args.get('tag', '')
+    tag = normalized_tag(tag).casefold() if tag else ''
+    result = directory_index.search(roots, query=request.args.get('q', '')[:500], tag=tag,
+        sort='tag' if request.args.get('sort') == 'tag' else 'name',
         excluded=excluded, scope_root=scope_root, scope_relative=scope_relative,
         recursive=recursive, **explorer_page_args())
     result['crawls'] = directory_index.crawl_status(active_profile()['id'], roots) if active_profile() else []
     result['scope_context'] = (dict(root_label=root_label(scope_root, index), relative=scope_relative,
                                     recursive=recursive) if scope_root is not None else None)
     return jsonify(explorer_items(result))
+
+
+def normalized_tag(name):
+    if not isinstance(name, str) or len(name) > 256 or any(unicodedata.category(char) in {'Cc', 'Cs'} for char in name):
+        abort(400)
+    name = ' '.join(unicodedata.normalize('NFC', name).split())
+    if not 1 <= len(name) <= 64:
+        abort(400)
+    return name
+
+
+@app.get('/api/tags')
+def tag_catalog_api():
+    if not active_profile():
+        abort(404)
+    return jsonify(tags=directory_index.tag_names())
+
+
+@app.route('/api/tags/<int:root_index>/<path:relpath>', methods=['GET', 'POST'])
+def file_tags_api(root_index, relpath):
+    if request.method == 'POST':
+        explorer_write_check()
+    profile, root, relative, _ = explorer_context(root_index, relpath)
+    source = safe_path(root, relative, profile)
+    if not kind_for_suffix(source.suffix.lower()):
+        abort(404)
+    observed = time.time_ns()
+    try:
+        identity = fingerprint(root / relative)
+    except (OSError, Conflict):
+        abort(404)
+    change = None
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or type(data.get('enabled')) is not bool:
+            abort(400)
+        if data.get('revision') != tag_revision(identity):
+            return jsonify(error='This file changed. Reopen Tags to edit the current file.'), 409
+        change = (normalized_tag(data.get('tag')), data['enabled'])
+    return jsonify(directory_index.file_tags(root, relative, identity, change=change, observed=observed))
 
 
 @app.route('/api/favorites', methods=['GET', 'POST'])
@@ -2414,7 +2460,9 @@ def forbidden(_):
 
 
 from cleanup_routes import register_cleanup
+from plugin_api import register_plugins
 register_cleanup(sys.modules[__name__])
+register_plugins(sys.modules[__name__])
 
 
 def automatic_thumbnail_candidates(stop):

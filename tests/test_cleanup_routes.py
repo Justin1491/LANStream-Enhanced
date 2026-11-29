@@ -73,6 +73,8 @@ class CleanupRoutes(unittest.TestCase):
         from cleanup_jobs import fingerprint
         source = self.root / 'sample clip.mp4'
         self.index.save_duration(self.root, source.name, fingerprint(source), 42.5)
+        self.index.file_tags(self.root, source.name, fingerprint(source),
+                             change=('Test tag', True), observed=time.time_ns())
         self.index.set_favorite('alice', self.root, source.name, 'video', source.name, True)
         self.index.set_favorite('bob', self.root, source.name, 'video', source.name, True)
         with patch.dict(self.server.SETTINGS, library_cleanup_enabled='true'):
@@ -86,6 +88,8 @@ class CleanupRoutes(unittest.TestCase):
             rows = self.client.get('/api/cleanup/files').get_json()['items']
             self.assertEqual([r['name'] for r in rows], [target.name])
             self.assertEqual(rows[0]['duration'], 42.5)
+            tags = self.client.get('/api/search?tag=test+tag').get_json()['items']
+            self.assertEqual([(item['name'], item['tags']) for item in tags], [(target.name, ['Test tag'])])
             for profile in ('alice', 'bob'):
                 favorite = self.index.favorites(profile, [self.root])['items'][0]
                 self.assertEqual(favorite['rel'], target.name)
@@ -255,6 +259,8 @@ class CleanupRoutes(unittest.TestCase):
         with patch.dict(self.server.SETTINGS, library_cleanup_enabled='true'):
             from cleanup_jobs import fingerprint
             self.index.save_duration(self.root, 'sample clip.mp4', fingerprint(self.root / 'sample clip.mp4'), 42.5)
+            self.index.file_tags(self.root, 'sample clip.mp4', fingerprint(self.root / 'sample clip.mp4'),
+                                 change=('Test tag', True), observed=time.time_ns())
             row = self.client.get('/api/cleanup/files').get_json()['items'][0]
             preview = self.wait_job(self.post(dict(action='preview_move', items=[{'selection_token': row['selection_token']}], operation_id=str(uuid.uuid4()))).get_json())
             token = preview['results'][0]['confirmation_token']
@@ -262,6 +268,7 @@ class CleanupRoutes(unittest.TestCase):
             self.assertEqual(moved['results'][0]['status'], 'moved')
             self.assertFalse((self.root / row['rel']).exists())
             self.assertEqual(self.client.get('/api/cleanup/files').get_json()['total'], 0)
+            self.assertEqual(self.client.get('/api/search?tag=test+tag').get_json()['total'], 0)
             trashed = self.client.get('/api/cleanup/trash').get_json()['items'][0]
             other = self.server.app.test_client()
             other.post('/login', data={'password': 'bob'})
@@ -272,6 +279,7 @@ class CleanupRoutes(unittest.TestCase):
             self.assertEqual((self.root / row['rel']).read_bytes(), b'fictional sample')
             self.assertTrue(self.index.wait_for_idle())
             self.assertEqual(self.client.get('/api/cleanup/files').get_json()['items'][0]['duration'], 42.5)
+            self.assertEqual(self.client.get('/api/search?tag=test+tag').get_json()['total'], 1)
 
     def test_reserved_paths_are_never_served_or_indexed(self):
         target = self.root / '.lanstream-trash'
