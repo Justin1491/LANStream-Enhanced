@@ -172,6 +172,85 @@ class PluginCatalogRoutes(unittest.TestCase):
                         if event['type'] == 'upsert' and event['file']['rel'] == target.name)
         self.assertNotEqual(replaced['id'], original['id'])
 
+    def test_same_size_replacement_after_first_sync_changes_catalog(self):
+        _, token = self.credential()
+        initial = self.files(token, kind='video')
+        original = initial['files'][0]
+        source = self.root / original['rel']
+        stamp = source.stat()
+        replacement = self.root / 'replacement.tmp'
+        replacement.write_bytes(b'next')
+        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        replacement.replace(source)
+        self.rescan()
+        events = self.changes(token, initial['change_cursor'])['changes']
+        updated = next(event['file'] for event in events if event['type'] == 'upsert')
+        self.assertNotEqual(updated['revision'], original['revision'])
+        self.assertNotEqual(updated['id'], original['id'])
+        self.assertIn({'type': 'remove', 'id': original['id']}, events)
+
+    def test_legacy_snapshot_refreshes_unverified_revision_once(self):
+        with self.index._lock, self.index._db:
+            self.index._db.execute('UPDATE entries SET identity=NULL,stamp=NULL')
+        _, token = self.credential()
+        first = self.files(token, kind='video')
+        self.rescan()
+        changed = self.changes(token, first['change_cursor'])
+        record = changed['changes'][0]['file']
+        self.assertEqual(record['id'], first['files'][0]['id'])
+        self.assertNotEqual(record['revision'], first['files'][0]['revision'])
+        self.rescan()
+        self.assertEqual(self.changes(token, changed['next_cursor'])['changes'], [])
+
+    @unittest.skipUnless(os.name == 'nt', 'tests case aliases on a Windows volume')
+    def test_directory_case_alias_and_legacy_duplicate_removals(self):
+        folder = self.root / 'Album'
+        folder.mkdir()
+        if not (self.root / 'album').exists():
+            self.skipTest('fixture volume distinguishes directory case')
+        (folder / 'inside.mp4').touch()
+        self.rescan(relative='album')
+        self.rescan(relative='Album')
+        self.rescan()
+        rid = root_id(self.root)
+        _, token = self.credential()
+
+        def paths():
+            return [item for item in self.files(token)['files'] if item['name'] == 'inside.mp4']
+
+        original, = paths()
+        self.assertEqual(original['rel'], 'Album/inside.mp4')
+        for spelling in ('album', 'Album'):
+            self.assertEqual(self.index.listing(self.root, spelling)['items'][0]['rel'], original['rel'])
+            self.assertEqual(self.index.search([self.root], query='inside', scope_root=rid,
+                                              scope_relative=spelling, recursive=False)['total'], 1)
+        with self.index._lock, self.index._db as db:
+            # An older cache indexed both spellings before the parent was refreshed.
+            db.execute("INSERT INTO folders SELECT root,'album',version,updated FROM folders "
+                       "WHERE root=? AND directory='Album'", (rid,))
+            db.execute("INSERT INTO entries SELECT root,'album',version,name,'album/'||name,kind,size,"
+                       "mtime,folded,identity,stamp FROM entries WHERE root=? AND directory='Album'", (rid,))
+            db.execute("INSERT INTO plugin_files SELECT lower(hex(randomblob(16))),root,'album','album/inside.mp4',"
+                       "kind,size,mtime,revision,identity,stamp,NULL,1 FROM plugin_files WHERE id=?", (original['id'],))
+            db.execute("INSERT INTO favorites VALUES('viewer',?,'album/inside.mp4','video','inside.mp4')", (rid,))
+            db.execute("INSERT INTO media_metadata VALUES(?,'album/inside.mp4',?,?, '{}',42,'ready',0,'')",
+                       (rid, original['size'], original['mtime']))
+        legacy = next(item for item in paths() if item['rel'].startswith('album/'))
+        cursor = self.files(token)['change_cursor']
+        self.rescan()
+        self.assertEqual(paths(), [original])
+        favorite, = self.index.favorites('viewer', [self.root])['items']
+        self.assertEqual((favorite['rel'], favorite['duration']), ('Album/inside.mp4', 42))
+        changes = self.changes(token, cursor)
+        self.assertEqual(changes['changes'], [{'type': 'remove', 'id': legacy['id']}])
+        (folder / 'inside.mp4').unlink()
+        folder.rmdir()
+        self.rescan()
+        self.assertEqual(paths(), [])
+        self.assertEqual(self.index.search([self.root], query='inside')['total'], 0)
+        self.assertEqual(self.changes(token, changes['next_cursor'])['changes'],
+                         [{'type': 'remove', 'id': original['id']}])
+
     def test_scope_changes_foreign_and_modified_cursors(self):
         _, token = self.credential()
         _, other = self.credential()

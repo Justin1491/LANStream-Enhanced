@@ -1309,6 +1309,7 @@ def explorer_items(result, include_metadata=False):
                 item['metadata'] = metadata
     routes = dict(folder='browse', video='video_detail', image='image_viewer',
                   pdf='document_viewer', comic='document_viewer', text='text_viewer')
+    writes_enabled = cleanup_service.writes_enabled() if result['items'] else False
     for number, item in enumerate(result['items']):
         index = indexes[item['root_id']]
         root = profile['roots'][index]
@@ -1318,7 +1319,7 @@ def explorer_items(result, include_metadata=False):
                     folder_url=url_for('browse', root_index=index, relpath=item['parent']),
                     location='/'.join(filter(None, (root_label(root, index), item['parent']))))
         if (item['kind'] != 'folder' and 'selection_token' not in item
-                and item['size'] is not None and item['mtime'] is not None and cleanup_service.writes_enabled()):
+                and item['size'] is not None and item['mtime'] is not None and writes_enabled):
             item['selection_token'] = cleanup_service.selection(profile, dict(version=None, duration=None, **{key: item[key] for key in ('root_id', 'rel', 'size', 'mtime')}))
         if item['kind'] not in {'folder', 'text'}:
             item['thumb_url'] = url_for('thumbnail', root_index=index, relpath=item['rel'])

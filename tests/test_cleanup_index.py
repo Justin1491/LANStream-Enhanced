@@ -48,7 +48,7 @@ class CleanupIndexTests(unittest.TestCase):
         with self.index._lock, self.index._db:
             version = self.index._db.execute('SELECT version FROM folders WHERE root=? AND directory=?', (rid, '')).fetchone()[0]
             # Cached-only siblings exercise query cost without thousands of filesystem writes.
-            self.index._db.executemany('INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?)',
+            self.index._db.executemany('INSERT INTO entries(root,directory,version,name,rel,kind,size,mtime,folded) VALUES(?,?,?,?,?,?,?,?,?)',
                 ((rid, '', version, f'other-{i}.mp4', f'other-{i}.mp4', 'video', 1, 1., f'other-{i}.mp4') for i in range(5000)))
             self.index._db.executemany('INSERT INTO folders VALUES(?,?,?,?)',
                 ((rid, f'folder-{i}', 'old', 1.) for i in range(5000)))
@@ -416,7 +416,7 @@ class CleanupIndexTests(unittest.TestCase):
         rid = root_id(self.root)
         with self.index._lock, self.index._db:
             self.index._db.execute("INSERT INTO folders VALUES(?,?,?,?)", (rid, '.LaNsTrEaM-TrAsH/item', 'old', 1))
-            self.index._db.execute("INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?)", (rid, '.LaNsTrEaM-TrAsH/item', 'old', 'payload.mp4', '.LaNsTrEaM-TrAsH/item/payload.mp4', 'video', 1, 1, 'payload.mp4'))
+            self.index._db.execute("INSERT INTO entries(root,directory,version,name,rel,kind,size,mtime,folded) VALUES(?,?,?,?,?,?,?,?,?)", (rid, '.LaNsTrEaM-TrAsH/item', 'old', 'payload.mp4', '.LaNsTrEaM-TrAsH/item/payload.mp4', 'video', 1, 1, 'payload.mp4'))
         self.index.set_favorite('p', self.root, '.LaNsTrEaM-TrAsH/item/payload.mp4', 'video', 'payload.mp4', True)
         search = self.index.search([self.root], query='payload')
         self.assertEqual(search['total'], 0)

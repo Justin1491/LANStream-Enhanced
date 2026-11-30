@@ -113,6 +113,12 @@ record previously visible in that scope. An offline share or incomplete scan
 keeps its last known catalog until a successful scan or a confirmed LANStream
 file operation establishes a change.
 
+Windows scans use the folder spelling reported by the filesystem. If an older
+index contains two spellings for the same folder, refreshing its parent removes
+the obsolete records and sends removal events for their IDs. Files cached by
+older versions without identity information receive a new revision the first
+time a scan verifies them. Workers should process that revision once.
+
 If a plugin has refresh permission, it can ask LANStream to index an authorized
 library. LANStream queues the request on its existing background indexer or
 reuses the crawl already in flight for that library and profile. The returned

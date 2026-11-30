@@ -100,7 +100,7 @@ class DirectoryIndex:
                 CREATE TABLE IF NOT EXISTS folders(root TEXT, directory TEXT, version TEXT,
                     updated REAL, PRIMARY KEY(root,directory));
                 CREATE TABLE IF NOT EXISTS entries(root TEXT, directory TEXT, version TEXT,
-                    name TEXT, rel TEXT, kind TEXT, size INTEGER, mtime REAL, folded TEXT,
+                    name TEXT, rel TEXT, kind TEXT, size INTEGER, mtime REAL, folded TEXT, identity TEXT, stamp TEXT,
                     PRIMARY KEY(root,directory,version,name));
                 CREATE TABLE IF NOT EXISTS favorites(profile TEXT, root TEXT, rel TEXT,
                     kind TEXT, name TEXT, PRIMARY KEY(profile,root,rel));
@@ -111,6 +111,7 @@ class DirectoryIndex:
                     excluded TEXT,paused INTEGER,PRIMARY KEY(profile,root));
                 CREATE TABLE IF NOT EXISTS crawl_frontier(profile TEXT,root TEXT,directory TEXT,
                     state TEXT,PRIMARY KEY(profile,root,directory));
+                CREATE INDEX IF NOT EXISTS crawl_frontier_directory ON crawl_frontier(root,directory);
                 CREATE TABLE IF NOT EXISTS index_roots(root TEXT PRIMARY KEY,path TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS hidden_files(path TEXT PRIMARY KEY,fingerprint TEXT,
                     pending INTEGER NOT NULL DEFAULT 0);
@@ -123,6 +124,9 @@ class DirectoryIndex:
                 CREATE INDEX IF NOT EXISTS favorites_path_lookup ON favorites(root,casefold(rel));
                 CREATE INDEX IF NOT EXISTS metadata_path_lookup ON media_metadata(root,casefold(rel));
                 CREATE INDEX IF NOT EXISTS folders_path_lookup ON folders(root,casefold(directory));
+                CREATE TABLE IF NOT EXISTS folder_aliases(root TEXT, alias TEXT, directory TEXT NOT NULL,
+                    PRIMARY KEY(root,alias));
+                CREATE INDEX IF NOT EXISTS folder_alias_target ON folder_aliases(root,directory);
                 CREATE TABLE IF NOT EXISTS tags(key TEXT PRIMARY KEY, name TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS file_tags(
                     path TEXT NOT NULL, directory TEXT NOT NULL, revision TEXT NOT NULL,
@@ -140,6 +144,10 @@ class DirectoryIndex:
             ''')
             hidden_columns = {row['name'] for row in self._db.execute('PRAGMA table_info(hidden_files)')}
             with self._db:
+                entry_columns = {row['name'] for row in self._db.execute('PRAGMA table_info(entries)')}
+                for column in ('identity', 'stamp'):
+                    if column not in entry_columns:
+                        self._db.execute(f'ALTER TABLE entries ADD COLUMN {column} TEXT')
                 if 'fingerprint' not in hidden_columns:
                     self._db.execute('ALTER TABLE hidden_files ADD COLUMN fingerprint TEXT')
                 if 'pending' not in hidden_columns:
@@ -188,11 +196,11 @@ class DirectoryIndex:
         return roots
 
     @contextmanager
-    def _reader(self):
+    def _reader(self, *, timeout=15):
         db = sqlite3.connect(self._db_path.as_uri() + '?mode=ro', uri=True, timeout=5)
         try:
             self._configure_queries(db)
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + timeout
             db.set_progress_handler(lambda: self._closed or time.monotonic() > deadline, 10000)
             db.execute('BEGIN')
             yield db
@@ -301,15 +309,74 @@ class DirectoryIndex:
             metadata = target.lstat()
             if stat.S_ISLNK(metadata.st_mode) or getattr(metadata, 'st_file_attributes', 0) & 0x400:
                 raise ValueError('Unsafe directory')
-        target.resolve(strict=True).relative_to(base)
-        return target
+        actual = target.resolve(strict=True).relative_to(base)
+        # Use the on-disk spelling for case aliases; retain the configured path for other aliases.
+        return root / actual if actual == Path(relative) else target
+
+    @staticmethod
+    def _cached_directory(db, rid, relative):
+        if os.name == 'nt' and relative:
+            row = db.execute('SELECT directory FROM folder_aliases WHERE root=? AND alias=?',
+                             (rid, relative)).fetchone()
+            if row:
+                return row[0]
+        return relative
+
+    def _cached_file(self, rid, relative):
+        parent, _, name = relative.rpartition('/')
+        return '/'.join(filter(None, (self._cached_directory(self._db, rid, parent), name)))
+
+    def _drop_subtree(self, rid, relative, scanning):
+        prefix = relative + '/'
+        if self.plugin_catalog.active:
+            self.plugin_catalog.drop_subtree(rid, relative)
+        for table in ('entries', 'folders', 'crawl_frontier', 'folder_aliases'):
+            # Keep both branches indexed, including for large roots with only one removed folder.
+            self._db.execute(f'DELETE FROM {table} WHERE (root=? AND directory=?) '
+                             'OR (root=? AND directory>=? AND directory<?)',
+                             (rid, relative, rid, prefix, relative + '0'))
+        for (root, directory), pending in self._jobs.items():
+            if pending is not scanning and root == rid and (directory == relative or directory.startswith(prefix)):
+                pending['expired'] = True
+
+    def _windows_branches(self, rid, directory, children):
+        # Legacy deep links could create snapshots without ever indexing their parent.
+        prefix = directory + '/' if directory else ''
+        bounds = ' AND directory<?' if prefix else ''
+        params = (rid, prefix, directory + '0') if prefix else (rid, '')
+        cached = self._db.execute('SELECT directory FROM folders WHERE root=? AND directory>?' + bounds, params)
+        branches = {prefix + path[len(prefix):].partition('/')[0] for path, in cached}
+        # A formerly aliased name may now exist independently on a case-sensitive share.
+        aliases = self._db.execute('SELECT alias,directory FROM folder_aliases WHERE root=? AND alias>?'
+                                   + (' AND alias<?' if prefix else ''), params)
+        invalid = []
+        for alias, actual in aliases:
+            child = prefix + alias[len(prefix):].partition('/')[0]
+            if child in children and actual != child and not actual.startswith(child + '/'):
+                invalid.append((rid, alias))
+        return branches - children, invalid
+
+    def _remember_folder_alias(self, rid, alias, directory):
+        self._db.execute('INSERT OR REPLACE INTO folder_aliases VALUES(?,?,?)', (rid, alias, directory))
+        # Preserve saved paths from older snapshots; an existing canonical record wins a conflict.
+        for table in ('favorites', 'media_metadata'):
+            match = 'WHERE root=? AND (rel=? OR (rel>=? AND rel<?))'
+            params = (rid, alias, alias + '/', alias + '0')
+            self._db.execute(f'UPDATE OR IGNORE {table} SET rel=?||substr(rel,?) ' + match,
+                             (directory, len(alias) + 1, *params))
+            self._db.execute(f'DELETE FROM {table} ' + match, params)
+        if self.plugin_catalog.active:
+            self.plugin_catalog.relocate_hidden(rid, alias, directory)
 
     def _scan(self, job):
         if job['expired'] or self._closed:
             return
-        rid, directory = job['key']
+        rid, requested = job['key']
+        target = self._safe_target(job['root'], requested)
+        directory = _relative(target.relative_to(job['root']).as_posix())
         version = uuid.uuid4().hex
         batch, replacements, observed_tags = [], {}, []
+        children = set()
         with self._lock:
             hidden = {row['rel']: row for row in self._db.execute(
                 'SELECT a.rel,a.path,h.fingerprint,h.pending FROM hidden_aliases a '
@@ -319,9 +386,11 @@ class DirectoryIndex:
             annotated_paths = {row['path'] for row in self._db.execute(
                 'SELECT path FROM file_tags WHERE directory=? UNION SELECT path FROM video_details WHERE directory=?',
                 (physical_directory, physical_directory))}
-            catalog_observations = {} if self.plugin_catalog.active else None
-            restoring = self.plugin_catalog.restore_paths(rid, directory) if catalog_observations is not None else set()
-        target = self._safe_target(job['root'], job['relative'])
+            restore_keys = {}
+            restoring = self.plugin_catalog.restore_paths(rid, directory) if self.plugin_catalog.active else set()
+            if self.plugin_catalog.active and requested != directory:
+                restoring.update(directory + rel[len(requested):]
+                                 for rel in self.plugin_catalog.restore_paths(rid, requested))
         try:
             with os.scandir(target) as entries:
                 for entry in entries:
@@ -336,8 +405,9 @@ class DirectoryIndex:
                     if kind is None:
                         continue
                     relative = '/'.join(filter(None, (directory, entry.name)))
-                    catalog_fields = (catalog_observation(metadata)
-                                      if catalog_observations is not None and kind != 'folder' else None)
+                    if kind == 'folder' and os.name == 'nt':
+                        children.add(relative)
+                    identity, stamp = catalog_observation(metadata) if kind != 'folder' else (None, None)
                     tombstone = hidden.get(relative.casefold())
                     if tombstone:
                         expected = json.loads(tombstone['fingerprint']) if tombstone['fingerprint'] else None
@@ -368,14 +438,33 @@ class DirectoryIndex:
                             revision = tag_revision(file_fingerprint(metadata))
                             if tagged:
                                 observed_tags.append((physical, revision, observed))
-                        if catalog_fields is not None:
-                            catalog_observations[relative] = catalog_fields + (revision if restoring_entry else None,)
-                    batch.append((rid, directory, version, entry.name, relative, kind, metadata.st_size, metadata.st_mtime, entry.name.casefold()))
+                            if restoring_entry:
+                                restore_keys[relative] = revision
+                    batch.append((rid, directory, version, entry.name, relative, kind, metadata.st_size,
+                                  metadata.st_mtime, entry.name.casefold(), identity, stamp))
                     if len(batch) == 256:
                         self._insert(batch)
                         batch.clear()
             if batch:
                 self._insert(batch)
+            missing, invalid_aliases, aliases = set(), [], {}
+            if os.name == 'nt':
+                with self._lock:
+                    if job['expired'] or self._closed:
+                        return
+                    missing, invalid_aliases = self._windows_branches(rid, directory, children)
+                if missing:
+                    spellings = {os.path.normcase(child) for child in children}
+                    for old in missing:
+                        if os.path.normcase(old) in spellings:
+                            try:
+                                actual = self._safe_target(job['root'], old).relative_to(job['root']).as_posix()
+                            except (OSError, ValueError, RuntimeError):
+                                continue
+                            if actual in children:
+                                aliases[old] = actual
+                if requested != directory:
+                    aliases[requested] = directory
             with self._condition:
                 if job['expired'] or self._closed:
                     return
@@ -391,20 +480,24 @@ class DirectoryIndex:
                             self._db.execute('DELETE FROM hidden_aliases WHERE path=?', (physical,))
                             self._db.execute('DELETE FROM hidden_files WHERE path=?', (physical,))
                     removed = self._db.execute("SELECT e.rel FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE e.root=? AND e.directory=? AND e.kind='folder' AND NOT EXISTS(SELECT 1 FROM entries n WHERE n.root=e.root AND n.directory=e.directory AND n.version=? AND n.name=e.name AND n.kind='folder')", (rid, directory, version)).fetchall()
-                    for row in removed:
-                        relative, prefix = row['rel'], row['rel'] + '/'
-                        if self.plugin_catalog.active:
-                            self.plugin_catalog.drop_subtree(rid, relative)
-                        for table, column in (('entries', 'directory'), ('folders', 'directory'), ('crawl_frontier', 'directory')):
-                            self._db.execute(f'DELETE FROM {table} WHERE root=? AND ({column}=? OR substr({column},1,?)=?)', (rid, relative, len(prefix), prefix))
-                        for key, pending in self._jobs.items():
-                            if key[0] == rid and (key[1] == relative or key[1].startswith(prefix)):
-                                pending['expired'] = True
+                    missing.update(row['rel'] for row in removed)
+                    self._db.executemany('DELETE FROM folder_aliases WHERE root=? AND alias=?', invalid_aliases)
+                    if requested != directory:
+                        self._db.execute('UPDATE OR IGNORE crawl_frontier SET directory=? WHERE root=? AND directory=?',
+                                         (directory, rid, requested))
+                        missing.add(requested)
+                    for relative in missing:
+                        self._drop_subtree(rid, relative, job)
+                    for alias, actual in aliases.items():
+                        self._remember_folder_alias(rid, alias, actual)
+                    if os.name == 'nt' and requested == directory and requested:
+                        self._db.execute('DELETE FROM folder_aliases WHERE root=? AND alias=?', (rid, requested))
                     if self.plugin_catalog.active:
-                        self.plugin_catalog.publish(rid, directory, version, catalog_observations or {})
+                        self.plugin_catalog.publish(rid, directory, version, restore_keys)
                     self._db.execute('INSERT OR REPLACE INTO folders VALUES(?,?,?,?)', (rid, directory, version, time.time()))
                     self._db.execute('DELETE FROM entries WHERE root=? AND directory=? AND version<>?', (rid, directory, version))
                 self._errors.pop(job['key'], None)
+                self._errors.pop((rid, directory), None)
                 job['finished'] = True
                 self._counts['scans_completed'] += 1
         finally:
@@ -417,7 +510,7 @@ class DirectoryIndex:
         with self._lock:
             if not self._closed:
                 with self._db:
-                    self._db.executemany('INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?)', batch)
+                    self._db.executemany('INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?)', batch)
 
     @staticmethod
     def _exclusion_sql(root, excluded, alias='e'):
@@ -604,16 +697,15 @@ class DirectoryIndex:
     def listing(self, root, relative='', *, page=1, page_size=100, sort='name', descending=False, query='', excluded=(), refresh=False, file_type='all', include_duration=False):
         self._register_roots([root])
         include_duration = include_duration or sort == 'duration'
-        relative = _relative(relative)
-        if relative == '.':
-            relative = ''
+        requested = _relative(relative)
         rid = root_id(root)
-        key = rid, relative
         with self._condition:
-            folder = self._db.execute('SELECT * FROM folders WHERE root=? AND directory=?', key).fetchone()
+            relative = self._cached_directory(self._db, rid, requested)
+            key = rid, requested
+            folder = self._db.execute('SELECT * FROM folders WHERE root=? AND directory=?', (rid, relative)).fetchone()
             stale = folder is not None and time.time() - folder['updated'] >= self.ttl
             if refresh or ((folder is None or stale) and key not in self._errors):
-                self._schedule(root, relative)
+                self._schedule(root, requested)
             if folder:
                 self._counts['cache_hits'] += 1
             clauses = ['e.root=?', 'e.directory=?', 'e.version=?', 'instr(e.folded,?)>0']
@@ -622,19 +714,21 @@ class DirectoryIndex:
             # Visibility filters otherwise make SQLite sort the entire folder for name pages.
             source = 'FROM entries e INDEXED BY entries_name_order ' if sort == 'name' else 'FROM entries e '
             result = self._page(source + (self._metadata_join() if include_duration else '') + ' WHERE ' + ' AND '.join(clauses + extra), params + values, page, page_size, sort, descending, file_type, include_duration)
-            error_state, error = self._errors.get(key, (None, None))
-            result.update(version=folder['version'] if folder else None, updated_at=folder['updated'] if folder else None, state=error_state or ('stale' if stale else 'ready' if folder else 'loading'), refreshing=key in self._jobs, error=error)
+            error_state, error = self._errors.get(key, self._errors.get((rid, relative), (None, None)))
+            result.update(version=folder['version'] if folder else None, updated_at=folder['updated'] if folder else None, state=error_state or ('stale' if stale else 'ready' if folder else 'loading'), refreshing=key in self._jobs or (rid, relative) in self._jobs, error=error)
             return result
 
     def thumbnail_entry(self, root, relative):
         relative = _relative(relative)
         self._register_roots([root])
         with self._lock:
+            rid = root_id(root)
+            relative = self._cached_file(rid, relative)
             row = self._db.execute(
                 'SELECT e.kind,e.size,e.mtime,e.version,(' + self._visible_sql() + ') AS visible '
                 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version '
                 'WHERE e.root=? AND e.directory=? AND e.rel=?',
-                (root_id(root), relative.rpartition('/')[0], relative)).fetchone()
+                (rid, relative.rpartition('/')[0], relative)).fetchone()
             if row is None and self._db.execute('SELECT 1 FROM hidden_aliases WHERE root=? AND rel=?',
                                                 (root_id(root), relative.casefold())).fetchone():
                 return dict(visible=False, kind=None, size=None, mtime=None)
@@ -653,7 +747,7 @@ class DirectoryIndex:
                     + ' AND ' + self._visible_sql()
                     + ''.join(' AND ' + clause for clause in extra)
                     + ' ORDER BY e.rel COLLATE BINARY LIMIT 100',
-                    [root_id(root), relative, after, *values]).fetchall()
+                    [root_id(root), self._cached_directory(self._db, root_id(root), relative), after, *values]).fetchall()
             if not rows:
                 return
             for row in rows:
@@ -686,6 +780,8 @@ class DirectoryIndex:
         scope_relative = '' if scope_relative == '.' else scope_relative
         excluded = excluded or {}
         with self._lock:
+            refreshing_roots = {key[0] for key in self._jobs}
+        with self._reader(timeout=math.inf) as db:
             clauses, params, coverage = [], [], []
             for root in roots:
                 if is_reserved_path(root):
@@ -698,20 +794,28 @@ class DirectoryIndex:
                 clauses.append('(' + ' AND '.join(part) + ')')
                 params.extend(values)
                 folder_clauses = ['f.root=?', 'NOT reserved_path(f.directory)', *(clause.replace('e.rel', 'f.directory') for clause in extra)]
-                self._db.create_function('casefold', 1, lambda value: value.casefold(), deterministic=True)
-                folders = self._db.execute('SELECT count(*),max(updated) FROM folders f WHERE ' + ' AND '.join(folder_clauses), [rid, *extra_values]).fetchone()
-                count = self._db.execute('SELECT count(*) FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE ' + ' AND '.join(part) + ' AND ' + self._visible_sql(), values).fetchone()[0]
-                coverage.append(dict(root_id=rid, folders=folders[0], items=count, updated_at=folders[1], refreshing=any(key[0] == rid for key in self._jobs)))
+                folders = db.execute('SELECT count(*),max(updated) FROM folders f WHERE ' + ' AND '.join(folder_clauses), [rid, *extra_values]).fetchone()
+                count = db.execute('SELECT count(*) FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE ' + ' AND '.join(part) + ' AND ' + self._visible_sql(), values).fetchone()[0]
+                coverage.append(dict(root_id=rid, folders=folders[0], items=count, updated_at=folders[1], refreshing=rid in refreshing_roots))
             sql = 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE (' + (' OR '.join(clauses) or '0') + ')'
             if query:
                 folded = query.casefold()
                 text_fields = []
+                def may_match(table, predicate, needles):
+                    # Scoped searches can check the files in scope more cheaply than scanning other libraries.
+                    sql = 'SELECT 1 FROM ' + table
+                    if scope_root is None:
+                        sql += ' WHERE ' + predicate
+                    return db.execute(sql + ' LIMIT 1', needles if scope_root is None else ()).fetchone()
+
                 if field in ('all', 'filename'):
                     text_fields.append('instr(e.folded,?)>0')
                     params.append(folded)
                 if field in ('all', 'tag'):
-                    text_fields.append(f'EXISTS (SELECT 1 FROM file_tags t WHERE {self._indexed_tag_match} AND instr(t.tag,?)>0)')
-                    params.append(folded)
+                    tag_match = 'instr(t.tag,?)>0'
+                    if may_match('file_tags t', 't.visible=1 AND ' + tag_match, (folded,)):
+                        text_fields.append(f'EXISTS (SELECT 1 FROM file_tags t WHERE {self._indexed_tag_match} AND {tag_match})')
+                        params.append(folded)
                 metadata_fields = {
                     'title': "instr(casefold(coalesce(json_extract(v.metadata,'$.title'),'')),?)>0",
                     'performer': "EXISTS (SELECT 1 FROM json_each(v.metadata,'$.performers') p WHERE instr(casefold(p.value),?)>0)",
@@ -719,12 +823,14 @@ class DirectoryIndex:
                 }
                 matches = [match for name, match in metadata_fields.items() if field in ('all', name)]
                 if matches:
-                    text_fields.append(f'EXISTS (SELECT 1 FROM video_details v WHERE {self._indexed_video_match} AND (' +
-                                       ' OR '.join(matches) + '))')
-                    params.extend([folded] * len(matches))
-                sql += ' AND (' + ' OR '.join(text_fields) + ')'
+                    metadata_match = '(' + ' OR '.join(matches) + ')'
+                    needles = [folded] * len(matches)
+                    if may_match('video_details v', 'v.visible=1 AND ' + metadata_match, needles):
+                        text_fields.append(f'EXISTS (SELECT 1 FROM video_details v WHERE {self._indexed_video_match} AND {metadata_match})')
+                        params.extend(needles)
+                sql += ' AND (' + (' OR '.join(text_fields) or '0') + ')'
             result = self._page(sql, params, page, page_size, sort=sort, descending=descending,
-                                file_type=file_type, tag=tag)
+                                file_type=file_type, tag=tag, db=db)
             result.update(coverage=coverage, state='ready', refreshing=any(x['refreshing'] for x in coverage), version=None, updated_at=max((x['updated_at'] or 0 for x in coverage), default=0), error=None)
             return result
 
@@ -733,8 +839,9 @@ class DirectoryIndex:
         extra, values = self._exclusion_sql(root, excluded.get(rid, ()))
         clauses, values = ['e.root=?', *extra], [rid, *values]
         if relative:
-            clauses.append('substr(e.rel,1,?)=?' if recursive else 'e.directory=?')
-            values.extend((len(relative) + 1, relative + '/') if recursive else (relative,))
+            directory = 'coalesce((SELECT directory FROM folder_aliases WHERE root=? AND alias=?),?)'
+            clauses.append(f"instr(e.rel,{directory}||'/')=1" if recursive else f'e.directory={directory}')
+            values.extend((rid, relative, relative))
         elif not recursive:
             clauses.append("e.directory=''")
         return clauses, values
@@ -881,6 +988,7 @@ class DirectoryIndex:
         relative = _relative(relative)
         extra, values = self._exclusion_sql(root, excluded)
         with self._reader() as db:
+            relative = self._cached_directory(db, root_id(root), relative)
             folder = db.execute('SELECT version,updated FROM folders WHERE root=? AND directory=?', (root_id(root), relative)).fetchone()
             result = self._page('FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version '
                                 "WHERE e.root=? AND e.directory=? AND e.kind='folder'"
@@ -905,6 +1013,7 @@ class DirectoryIndex:
         fingerprint = {key: fingerprint[key] for key in ('size', 'mtime', 'mtime_ns', 'ctime_ns', 'ino', 'dev')}
         values = (fingerprint['size'], fingerprint['mtime'], json.dumps(fingerprint), duration, status, str(error)[:500])
         with self._lock, self._db:
+            relative = self._cached_file(root_id(root), relative)
             if require_entry:
                 current = self._db.execute('SELECT 1 FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version '
                                           "WHERE e.root=? AND e.rel=? AND e.kind='video' AND e.size=? AND e.mtime=? AND " + self._visible_sql(),
@@ -1052,9 +1161,9 @@ class DirectoryIndex:
             for row in entries:
                 if row['size'] == before['size'] and row['mtime'] == before['mtime']:
                     rel = Path(row['rel']).with_name(name).as_posix()
-                    self._db.execute('INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?,?,?,?)',
+                    self._db.execute('INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                                      (row['root'], row['directory'], row['version'], name, rel, row['kind'],
-                                      fingerprint['size'], fingerprint['mtime'], name.casefold()))
+                                      fingerprint['size'], fingerprint['mtime'], name.casefold(), row['identity'], None))
             for row in favorites:
                 rel = Path(row['rel']).with_name(name).as_posix()
                 self._db.execute('UPDATE OR REPLACE favorites SET rel=?,name=? WHERE profile=? AND root=? AND rel=?',
@@ -1078,6 +1187,8 @@ class DirectoryIndex:
         self._register_roots([root])
         relative = _relative(relative)
         with self._lock, self._db:
+            rid = root_id(root)
+            relative = self._cached_directory(self._db, rid, relative) if kind == 'folder' else self._cached_file(rid, relative)
             if enabled:
                 self._db.execute('INSERT OR REPLACE INTO favorites VALUES(?,?,?,?,?)', (str(profile_id), root_id(root), relative, kind, name))
             else:
@@ -1153,6 +1264,7 @@ class DirectoryIndex:
         relative = _relative(relative)
         rid = root_id(root)
         with self._condition, self._db:
+            relative = self._cached_directory(self._db, rid, relative)
             previous = self._db.execute('SELECT relative,excluded FROM crawls WHERE profile=? AND root=?', (str(profile_id), rid)).fetchone()
             exclusions = json.dumps([str(value) for value in excluded])
             unfinished = self._db.execute("SELECT 1 FROM crawl_frontier WHERE profile=? AND root=? AND state IN ('pending','scanning') LIMIT 1", (str(profile_id), rid)).fetchone()

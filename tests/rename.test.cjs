@@ -5,8 +5,12 @@ const vm = require('node:vm');
 
 function page(result = {status:'renamed',name:'Summer.final.mp4'}, options = {}) {
   const elements = {};
-  for (const id of ['renameDialog','renameForm','renameCurrent','renameName','renameExtension','renameStatus','renameCancel','renameSave']) {
-    elements[id] = {value:'',disabled:false,isConnected:true,focus(){},select(){},
+  const ids = ['renameDialog','renameForm','renameCurrent','renameName','renameExtension','renameStatus','renameCancel','renameSave'];
+  if (options.editor) ids.push('renameTitle','renameHint','fileEditorFields','fileEditorTag','fileEditorTags',
+    'fileEditorPerformer','fileEditorPerformers','fileEditorMetadata','fileEditorStudio','fileEditorTitle',
+    'fileEditorAddTag','fileEditorAddPerformer');
+  for (const id of ids) {
+    elements[id] = {value:'',disabled:false,isConnected:true,focus(){},select(){},replaceChildren(){},
       showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},
       addEventListener(type,callback){this['on'+type]=callback;}};
   }
@@ -24,6 +28,44 @@ function page(result = {status:'renamed',name:'Summer.final.mp4'}, options = {})
   return {elements,calls,navigation,open:window.LANStreamRename,expire:()=>{for(const fn of [...deadlines.values()])fn();}};
 }
 const submit = p => p.elements.renameForm.onsubmit({preventDefault(){}});
+
+test('reopened pending editor reloads details after conflict and saves a corrected filename', async () => {
+  let submissions = 0, reads = 0, finishRead;
+  const ok = data => ({ok:true, json:async () => data});
+  const details = ok({tags:[],metadata:null,revision:'file',version:'v1'});
+  const p = page(undefined, {editor:true, fetchHook:async url => {
+    if (url === '/details') {
+      if (++reads === 1) return details;
+      return new Promise(resolve => { finishRead = () => resolve(details); });
+    }
+    assert.equal(url, '/api/cleanup/actions');
+    if (++submissions === 1) return new Promise(() => {});
+    return ok({state:'complete',results:[submissions === 2 ? {status:'error',error:'Destination exists'}
+      : {status:'renamed',name:'corrected.mp4'}]});
+  }});
+  const item = {name:'clip.mp4', rel:'clip.mp4', root_id:'library', selection_token:'signed', details_url:'/details'};
+  p.open(item);
+  await new Promise(setImmediate);
+  p.elements.renameName.value = 'existing';
+  const pending = submit(p);
+  await new Promise(setImmediate);
+  p.elements.renameCancel.onclick();
+  await pending;
+  p.open(item);
+  await submit(p);
+  assert.equal(p.elements.renameSave.disabled, true);
+  finishRead();
+  await new Promise(setImmediate);
+  assert.equal(p.elements.renameStatus.textContent, 'Destination exists');
+  assert.equal(p.elements.renameName.value, 'existing');
+  p.elements.renameName.value = 'corrected';
+  await submit(p);
+  assert.equal(submissions, 3);
+  assert.equal(new URL(p.navigation[0]).pathname.split('/').pop(), 'corrected.mp4');
+  const posts = p.calls.filter(call => call.init.method === 'POST').map(call => JSON.parse(call.init.body));
+  assert.equal(posts[0].operation_id, posts[1].operation_id);
+  assert.notEqual(posts[1].operation_id, posts[2].operation_id);
+});
 
 test('rename preselects only the stem, fixes extension, and Cancel never writes', () => {
   const p=page();p.open({name:'clip.final.MP4',selection_token:'signed'});

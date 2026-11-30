@@ -515,6 +515,17 @@ class ExplorerRoutes(unittest.TestCase):
                             excluded={self.server.root_id(self.root): ('Private',)}, page_size=1, page=2)
         self.assertEqual((page['total'], names(page)), (2, [a]))
 
+    def test_browse_checks_write_permission_once_per_page(self):
+        for n in range(100):
+            (self.root / f'clip-{n}.mp4').touch()
+        self.warm()
+        for enabled in (True, False):
+            with patch.object(self.server.cleanup_service, 'writes_enabled', return_value=enabled) as permission:
+                rows = self.client.get('/api/browse/0/').get_json()['items']
+            self.assertEqual(len(rows), 100)
+            permission.assert_called_once_with()
+            self.assertTrue(all(('selection_token' in row) == enabled for row in rows if row['kind'] == 'video'))
+
     def test_search_scope_context_names_authorized_location_without_server_paths(self):
         response = self.client.get('/api/search?scope=folder&root=0&relative=Albums/Nature')
         self.assertEqual(response.status_code, 200)

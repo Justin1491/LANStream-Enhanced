@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -40,6 +41,59 @@ class DirectoryIndexTests(unittest.TestCase):
         self.assertTrue(self.index.wait_for_idle())
         self.assertEqual(self.index.listing(self.root)['total'], 100)
         self.assertEqual(len(self.index.listing(self.root, page_size=1)['items']), 1)
+
+    def test_unmatched_annotations_search_uses_independent_snapshot(self):
+        (self.root / 'movie.mp4').touch()
+        self.ready()
+        from directory_index import file_fingerprint
+        fingerprint = file_fingerprint((self.root / 'movie.mp4').stat())
+        initial = self.index.file_details(self.root, 'movie.mp4', fingerprint, True)
+        self.index.file_details(self.root, 'movie.mp4', fingerprint, True, observed=time.time_ns(),
+                                change=dict(version=initial['version'], tags=['Travel'],
+                                            metadata=dict(title='Holiday', studio='', performers=[])))
+        entered, release = threading.Event(), threading.Event()
+        page = self.index._page
+
+        def held_page(sql, *args, **kwargs):
+            self.assertNotIn('FROM file_tags', sql)
+            self.assertNotIn('FROM video_details', sql)
+            self.assertIsNot(kwargs['db'], self.index._db)
+            entered.set()
+            release.wait(5)
+            return page(sql, *args, **kwargs)
+
+        with ThreadPoolExecutor(max_workers=2) as pool, patch.object(self.index, '_page', side_effect=held_page):
+            search = pool.submit(self.index.search, [self.root], query='movie', field='all')
+            try:
+                self.assertTrue(entered.wait(3))
+                pool.submit(self.index.set_favorite, 'fixture', self.root, 'movie.mp4',
+                            'video', 'movie.mp4', True).result(timeout=2)
+            finally:
+                release.set()
+            self.assertEqual(search.result()['total'], 1)
+        for field in ('title', 'tag', 'performer', 'studio'):
+            self.assertEqual(self.index.search([self.root], query='movie', field=field)['total'], 0)
+
+    def test_old_snapshot_acquires_identity_columns_without_rescanning(self):
+        database = Path(self.tmp.name) / 'legacy.sqlite'
+        rid = root_id(self.root)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript('''
+                PRAGMA user_version=1;
+                CREATE TABLE entries(root TEXT,directory TEXT,version TEXT,name TEXT,rel TEXT,
+                    kind TEXT,size INTEGER,mtime REAL,folded TEXT, PRIMARY KEY(root,directory,version,name));
+                CREATE TABLE folders(root TEXT,directory TEXT,version TEXT,updated REAL,PRIMARY KEY(root,directory));
+            ''')
+            db.execute('INSERT INTO folders VALUES(?,?,?,?)', (rid, '', 'saved', time.time()))
+            db.execute('INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?)',
+                       (rid, '', 'saved', 'movie.mp4', 'movie.mp4', 'video', 4, 1, 'movie.mp4'))
+        with closing(DirectoryIndex(database, lambda suffix: 'video')) as legacy:
+            self.assertEqual(legacy.listing(self.root)['items'][0]['rel'], 'movie.mp4')
+            self.assertEqual(legacy.metrics()['scans_started'], 0)
+            with legacy._lock:
+                legacy.plugin_catalog.enable(legacy._visible_sql())
+                record, = legacy.plugin_catalog.files({rid: ()}, 'video')
+            self.assertEqual(record['rel'], 'movie.mp4')
 
     def test_thumbnail_sources_cover_folder_in_batches_without_crawling_or_exclusions(self):
         for number in range(205):
@@ -206,7 +260,8 @@ class DirectoryIndexTests(unittest.TestCase):
         class Stream:
             def __enter__(self):
                 return (SimpleNamespace(name=f'video{n}.mp4', is_symlink=lambda: False,
-                        stat=lambda **kw: SimpleNamespace(st_mode=0o100644, st_size=10, st_mtime=1))
+                        stat=lambda **kw: SimpleNamespace(st_mode=0o100644, st_size=10, st_mtime=1,
+                            st_ino=0, st_mtime_ns=10**9, st_ctime_ns=10**9))
                         for n in range(count))
 
             def __exit__(self, *args):
@@ -254,7 +309,8 @@ class DirectoryIndexTests(unittest.TestCase):
                 def entries():
                     for n in range(257):
                         yield SimpleNamespace(name=f'new{n}.mp4', is_symlink=lambda: False,
-                            stat=lambda **kw: SimpleNamespace(st_mode=0o100644, st_size=1, st_mtime=1))
+                            stat=lambda **kw: SimpleNamespace(st_mode=0o100644, st_size=1, st_mtime=1,
+                                st_ino=0, st_mtime_ns=10**9, st_ctime_ns=10**9))
                     raise OSError('interrupted')
                 return entries()
             def __exit__(self, *args):

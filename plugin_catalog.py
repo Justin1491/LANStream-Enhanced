@@ -100,9 +100,9 @@ class PluginCatalog:
             with self.db:
                 self.db.execute('INSERT INTO plugin_catalog_state VALUES (1,?)', (key,))
                 self.db.execute('''
-                    INSERT INTO plugin_files(id,root,directory,rel,kind,size,mtime,revision,visible)
+                    INSERT INTO plugin_files(id,root,directory,rel,kind,size,mtime,revision,visible,identity,stamp)
                     SELECT lower(hex(randomblob(16))),e.root,e.directory,e.rel,e.kind,e.size,e.mtime,
-                           lower(hex(randomblob(16))),1
+                           lower(hex(randomblob(16))),1,e.identity,e.stamp
                     FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version
                     WHERE e.kind<>'folder' AND ''' + visible_sql)
                 self.prune()
@@ -128,7 +128,7 @@ class PluginCatalog:
         return {row['rel'] for row in self.db.execute(
             'SELECT rel FROM plugin_files WHERE root=? AND directory=? AND visible=0', (root, directory))}
 
-    def publish(self, root, directory, version, observations):
+    def publish(self, root, directory, version, restore_keys):
         old = {row['rel']: row for row in self.db.execute(
             'SELECT * FROM plugin_files WHERE root=? AND directory=? AND visible=1', (root, directory))}
         removed = []
@@ -136,17 +136,17 @@ class PluginCatalog:
         updated = []
         restored = []
         learned = []
-        for row in self.db.execute('SELECT rel,kind,size,mtime FROM entries '
+        for row in self.db.execute('SELECT rel,kind,size,mtime,identity,stamp FROM entries '
                                    "WHERE root=? AND directory=? AND version=? AND kind<>'folder'",
                                    (root, directory, version)):
-            rel, kind, size, mtime = row
-            identity, stamp, restore_key = observations.get(rel, (None, None, None))
+            rel, kind, size, mtime, identity, stamp = row
             previous = old.pop(rel, None)
             if previous and (previous['kind'] != kind or
                              previous['identity'] and identity and previous['identity'] != identity):
                 removed.append((previous['id'],))
                 previous = None
             if previous is None:
+                restore_key = restore_keys.get(rel)
                 saved = restore_key and self.db.execute(
                     'SELECT id FROM plugin_files WHERE root=? AND rel=? AND restore_key=? AND visible=0 LIMIT 1',
                     (root, rel, restore_key)).fetchone()
@@ -154,7 +154,7 @@ class PluginCatalog:
                     restored.append((identity, stamp, saved['id']))
                 else:
                     inserted.append((root, directory, rel, kind, size, mtime, identity, stamp))
-            elif (previous['size'] != size or previous['mtime'] != mtime
+            elif (previous['size'] != size or previous['mtime'] != mtime or (identity and previous['identity'] is None)
                   or (previous['stamp'] and stamp and previous['stamp'] != stamp)):
                 updated.append((size, mtime, identity, stamp, previous['id']))
             elif identity is not None and previous['stamp'] is None:
@@ -173,8 +173,13 @@ class PluginCatalog:
 
     def drop_subtree(self, root, relative):
         prefix = relative + '/'
-        self.db.execute('DELETE FROM plugin_files WHERE root=? AND visible=1 '
-                        'AND (directory=? OR substr(directory,1,?)=?)', (root, relative, len(prefix), prefix))
+        self.db.execute('DELETE FROM plugin_files WHERE visible=1 AND ((root=? AND directory=?) '
+                        'OR (root=? AND directory>=? AND directory<?))', (root, relative, root, prefix, relative + '0'))
+
+    def relocate_hidden(self, root, alias, directory):
+        self.db.execute('UPDATE plugin_files SET directory=?||substr(directory,?),rel=?||substr(rel,?) '
+                        'WHERE visible=0 AND root=? AND (directory=? OR (directory>=? AND directory<?))',
+                        (directory, len(alias) + 1, directory, len(alias) + 1, root, alias, alias + '/', alias + '0'))
 
     def _at_path(self, root, root_path, relative, physical):
         return self.db.execute(

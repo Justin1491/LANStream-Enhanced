@@ -102,7 +102,7 @@
     if (value && !values.some(name => name.toLowerCase() === value.toLowerCase())) values.push(value);
     input.value = '';
   }
-  async function loadEditor(item) {
+  async function loadEditor(item, statusAfterLoad = '') {
     $('renameStatus').textContent = 'Loading file details…';
     suggestionList();
     const reading = controller = new AbortController();
@@ -119,8 +119,8 @@
       renderDraft();
       fields.hidden = false;
       $('renameSave').disabled = false;
-      $('renameStatus').textContent = '';
-      $('renameTitle').focus();
+      $('renameStatus').textContent = statusAfterLoad;
+      $(statusAfterLoad ? 'renameName' : 'renameTitle').focus();
     } catch (error) {
       if (dialog.open && controller === reading) $('renameStatus').textContent = reading.signal.aborted
         ? 'File details unavailable. Close and reopen the editor to try again.'
@@ -249,6 +249,10 @@
       if (fields) fields.disabled = pending.has(key);
       $('renameSave').textContent = pending.has(key) ? 'Check rename' : edit ? 'Save changes' : 'Save name';
       $('renameCancel').textContent = pending.has(key) ? 'Close' : 'Cancel';
+      if (dialog.open && edit && !draft && !pending.has(key)) {
+        $('renameSave').disabled = true;
+        loadEditor(current, $('renameStatus').textContent);
+      }
     }
   };
   const inline = $('inlineTags');
