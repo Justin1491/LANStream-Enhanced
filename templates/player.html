@@ -15,7 +15,8 @@
 <button id="fullscreenTop" type="button" aria-label="Enter fullscreen">Fullscreen</button>
 </div>
 <div class="video-stage" id="videoStage"><video id="video" playsinline preload="metadata"></video>
-<div id="playerMessage" class="player-message">{% if autoplay %}Starting playback…{% else %}Tap Play to start playback.{% endif %}</div></div>
+<div id="playerMessage" class="player-message" role="status">{% if autoplay %}Starting playback…{% else %}Tap Play to start playback.{% endif %}</div>
+<button id="tryCompatible" type="button" hidden>Try compatible playback</button></div>
 <div class="player-controls" id="playerControls">
 <div class="player-seek-row">
 <span id="currentLabel">0:00</span>
@@ -81,27 +82,75 @@ const autoplay={{ autoplay|tojson }};
 const totalDuration={{ duration }};
 const playerShell=document.getElementById("playerShell"),
  video=document.getElementById("video"), message=document.getElementById("playerMessage"),
- playerControls=document.getElementById("playerControls"),
+ playerControls=document.getElementById("playerControls"), tryCompatible=document.getElementById("tryCompatible"),
  togglePlay=document.getElementById("togglePlay"), back30=document.getElementById("back30"),
  forward30=document.getElementById("forward30"), seek=document.getElementById("seek"),
  currentLabel=document.getElementById("currentLabel"), volume=document.getElementById("volume"),
  fullscreenTop=document.getElementById("fullscreenTop"), audioSelect=document.getElementById("audioSelect"),
  subtitleSelect=document.getElementById("subtitleSelect");
 const nativeUrl={{ url_for('media_file',root_index=root_index,relpath=relpath)|tojson }};
-const transcodeBase={{ url_for('transcoded_media',root_index=root_index,relpath=relpath)|tojson }};
-const hlsBase={{ url_for('hls_media',root_index=root_index,relpath=relpath)|tojson }};
+const transcodeBase={{ url_for('transcoded_media',root_index=root_index,relpath=relpath,even=1 if even_dimensions else none)|tojson }};
+const hlsBase={{ url_for('hls_media',root_index=root_index,relpath=relpath,even=1 if even_dimensions else none)|tojson }};
 const hlsToken={{ hls_token|tojson }};
 const nativeHls=!!(video.canPlayType&&video.canPlayType('application/vnd.apple.mpegurl'));
 const subtitleBase={{ url_for('subtitle',root_index=root_index,relpath=relpath)|tojson }};
 let logicalOffset=0,started=false,dragging=false,lowBandwidth=false,controlsTimer=null,hlsSerial=0,hlsResumeAt=null,directSeekAt=null,preparing=false,lastReport=null,needsPlayGesture=false,hlsPreparation=null;
+let compatiblePlayback=false,directPlayWanted=false,stallWatch=null;
+let shortPlaylistUrl=null;
+const directStallDelay=15000;
 
 function fmt(sec){sec=Math.max(0,Math.floor(sec||0));const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=sec%60;return h?`${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`:`${m}:${String(s).padStart(2,"0")}`;}
-function usingDirect(){return nativePlayback&&!lowBandwidth;}
+function usingDirect(){return nativePlayback&&!lowBandwidth&&!compatiblePlayback;}
 function logicalTime(){return !started||preparing?logicalOffset:usingDirect()?(directSeekAt??(video.currentTime||0)):logicalOffset+(video.currentTime||0);}
 function audio(){return audioSelect?audioSelect.value:"";}
 function msg(t){message.textContent=t;message.classList.toggle("hidden",!t);}
 function playButton(playing){const label=playing?"Pause":"Play";togglePlay.setAttribute("aria-label",label);togglePlay.setAttribute("title",label);}
-function playbackRejected(error){if(error.name==="NotAllowedError"){needsPlayGesture=true;msg("Tap Play to start playback.");}}
+function clearStall(){
+ if(stallWatch){window.clearTimeout(stallWatch.timer);stallWatch=null;}
+ if(!tryCompatible.hidden){
+  if(document.activeElement===tryCompatible)togglePlay.focus();
+  tryCompatible.hidden=true;msg("");
+ }
+}
+function noteDirectProgress(){
+ if(!stallWatch||video.paused||video.seeking||video.currentTime===stallWatch.position)return;
+ if(video.readyState>=3){clearStall();msg("");return;}
+ // A frame can advance while data is still arriving too slowly to play continuously.
+ stallWatch.position=video.currentTime;
+ stallWatch.deadline=window.performance.now()+directStallDelay;
+ if(!tryCompatible.hidden){clearStall();watchDirectStall();}
+}
+function watchDirectStall(){
+ if(!usingDirect()||!directPlayWanted||stallWatch||video.error)return;
+ const watch={position:video.currentTime,deadline:window.performance.now()+directStallDelay};
+ stallWatch=watch;
+ function check(){
+  if(stallWatch!==watch)return;
+  if(!directPlayWanted||video.error||video.ended){clearStall();return;}
+  noteDirectProgress();
+  if(stallWatch!==watch)return;
+  const remaining=watch.deadline-window.performance.now();
+  if(remaining>0){watch.timer=window.setTimeout(check,remaining);return;}
+  msg("Playback is taking longer than usual.");tryCompatible.hidden=false;
+ }
+ watch.timer=window.setTimeout(check,directStallDelay);
+}
+function playVideo(){
+ const generation=hlsSerial;
+ if(usingDirect()){directPlayWanted=true;watchDirectStall();}
+ video.play().catch(error=>{
+  if(generation===hlsSerial&&error.name==="NotAllowedError"){
+   clearStall();directPlayWanted=false;needsPlayGesture=true;msg("Tap Play to start playback.");
+  }
+ });
+}
+function useCompatiblePlayback(){
+ const at=directSeekAt??(video.currentTime||logicalOffset);
+ compatiblePlayback=true;clearStall();
+ if(directPlayWanted){transcode(at);return;}
+ ++hlsSerial;directSeekAt=null;logicalOffset=at;started=false;
+ msg("Tap Play to start compatible playback.");
+}
 function subtitles(start){
  video.querySelectorAll("track").forEach(t=>t.remove());
  if(!subtitleSelect||!subtitleSelect.value)return;
@@ -115,7 +164,9 @@ function playbackReport(report){
  output.textContent=JSON.stringify({server:report,browser:{readyState:video.readyState,
   width:video.videoWidth||0,height:video.videoHeight||0,error:video.error?video.error.code:null}},null,2);
 }
-async function prepareHls(url,generation){
+async function prepareHls(url,generation,retryShortPlaylist=false){
+ shortPlaylistUrl=null;preparing=true;
+ video.pause?.();hlsResumeAt=null;video.removeAttribute('src');video.load();
  const controller=new AbortController();
  hlsPreparation=controller;
  const timeout=window.setTimeout(()=>controller.abort(),90000);
@@ -128,8 +179,10 @@ async function prepareHls(url,generation){
    if(!response.ok||report.state==='failed'){
     preparing=false;msg('The server encoder failed to start playback. Open Playback details for the failure.');return;
    }
-   if(report.state==='ready'){
-    preparing=false;video.src=url;video.load();video.play().catch(playbackRejected);return;
+   const shortLivePlaylist=report.running&&report.files?.segments<3;
+   if(report.state==='ready'&&!(retryShortPlaylist&&shortLivePlaylist)){
+    if(!retryShortPlaylist&&shortLivePlaylist)shortPlaylistUrl=url;
+    hlsResumeAt=null;preparing=false;video.src=url;video.load();playVideo();return;
    }
    msg('Preparing playback…');
    await new Promise(resolve=>window.setTimeout(resolve,1000));
@@ -141,27 +194,28 @@ async function prepareHls(url,generation){
  }finally{window.clearTimeout(timeout);if(hlsPreparation===controller)hlsPreparation=null;}
 }
 function transcode(at){
+ clearStall();directPlayWanted=false;
  hlsResumeAt=null;directSeekAt=null;needsPlayGesture=false;
  logicalOffset=Math.max(0,Math.min(totalDuration,at));subtitles(logicalOffset);msg("Starting transcoded stream…");
  const generation=++hlsSerial,base=nativeHls?hlsBase:transcodeBase,stream=nativeHls?"stream="+hlsToken+"-"+generation+"&":"";
- const url=base+"?"+stream+"start="+encodeURIComponent(logicalOffset)+"&audio="+encodeURIComponent(audio())+(lowBandwidth?"&low=1":"");
+ const url=base+(base.includes('?')?'&':'?')+stream+"start="+encodeURIComponent(logicalOffset)+"&audio="+encodeURIComponent(audio())+(lowBandwidth?"&low=1":"");
  if(nativeHls){
-  preparing=true;if(video.pause)video.pause();hlsResumeAt=null;video.removeAttribute('src');video.load();
   prepareHls(url,generation);return;
  }
  video.src=url;
- video.load();video.play().catch(playbackRejected);
+ video.load();playVideo();
 }
 function start(at=0){
- hlsResumeAt=null;
+ hlsResumeAt=shortPlaylistUrl=null;
  if(usingDirect()){
-  const generation=++hlsSerial;preparing=false;directSeekAt=at;
+  const generation=++hlsSerial;preparing=false;directSeekAt=logicalOffset=at;directPlayWanted=true;
   if(!started){subtitles(0);video.src=nativeUrl;video.load();}
+  watchDirectStall();
   const playAt=()=>{
    if(generation!==hlsSerial||!usingDirect())return;
    try{video.currentTime=directSeekAt;}catch(_){}
    directSeekAt=null;
-   video.play().catch(playbackRejected);
+   if(directPlayWanted)playVideo();
   };
   if(video.readyState>=1)playAt();else video.addEventListener("loadedmetadata",playAt,{once:true});
  }else transcode(at);
@@ -171,8 +225,10 @@ function go(t){
  t=Math.max(0,Math.min(totalDuration,t));
  if(!started)return start(t);
  if(!usingDirect())return transcode(t);
+ logicalOffset=t;clearStall();
  if(directSeekAt!==null)directSeekAt=t;
  else video.currentTime=t;
+ watchDirectStall();
 }
 function fullscreenElement(){return document.fullscreenElement||document.webkitFullscreenElement||null;}
 function isFullscreen(){return fullscreenElement()===playerShell||!!video.webkitDisplayingFullscreen;}
@@ -207,17 +263,60 @@ function updateFullscreenState(){
  showControls();
 }
 
-togglePlay.onclick=()=>{showControls();if(preparing)return;if(!started)return start(logicalOffset);if(needsPlayGesture){needsPlayGesture=false;video.play().catch(playbackRejected);return;}if(video.paused&&nativeHls&&!usingDirect())return go(video.ended?0:logicalTime());video.paused?video.play().catch(playbackRejected):video.pause();};
+togglePlay.onclick=()=>{
+ showControls();
+ if(preparing)return;
+ if(!started)return start(logicalOffset);
+ if(needsPlayGesture){needsPlayGesture=false;playVideo();return;}
+ if(video.paused&&nativeHls&&!usingDirect())return go(video.ended?0:logicalTime());
+ if(video.paused)playVideo();
+ else{directPlayWanted=false;clearStall();video.pause();}
+};
+tryCompatible.onclick=()=>{if(!tryCompatible.hidden&&usingDirect()&&directPlayWanted)useCompatiblePlayback();};
 back30.onclick=()=>{showControls();go(logicalTime()-30);};
 forward30.onclick=()=>{showControls();go(logicalTime()+30);};
-video.addEventListener("playing",()=>{needsPlayGesture=false;msg("");playButton(true);scheduleControlsHide();});
-video.addEventListener("pause",()=>{if(!preparing&&nativeHls&&!usingDirect()&&started&&video.readyState>=1)hlsResumeAt=logicalTime();playButton(false);showControls();clearControlsTimer();});
-video.addEventListener("play",()=>{if(hlsResumeAt!==null){const at=hlsResumeAt;hlsResumeAt=null;go(at>=totalDuration-0.1?0:at);}});
-video.addEventListener("waiting",()=>{if(started&&!video.paused)msg("Buffering…");});
-video.addEventListener("error",()=>{if(preparing)return;const e=video.error;msg("Playback failed"+(e?` (browser error ${e.code})`:"")+". Open Playback details or /transcoder-status.");if(lastReport)playbackReport(lastReport);});
+video.addEventListener("playing",()=>{
+ clearStall();
+ if(usingDirect()&&video.readyState<3)watchDirectStall();
+ needsPlayGesture=false;msg("");playButton(true);scheduleControlsHide();
+});
+video.addEventListener("pause",()=>{
+ if(!preparing&&video.paused&&!video.error)shortPlaylistUrl=null;
+ if(video.paused&&!video.error&&directSeekAt===null){directPlayWanted=false;clearStall();}
+ if(!preparing&&!video.error&&nativeHls&&!usingDirect()&&started&&video.readyState>=1)hlsResumeAt=logicalTime();
+ playButton(false);showControls();clearControlsTimer();
+});
+video.addEventListener("play",()=>{
+ if(usingDirect()&&started&&!video.paused){directPlayWanted=true;watchDirectStall();}
+ if(hlsResumeAt!==null){const at=hlsResumeAt;hlsResumeAt=null;go(at>=totalDuration-0.1?0:at);}
+});
+video.addEventListener("waiting",()=>{
+ if(started&&!video.paused&&!video.error){if(tryCompatible.hidden)msg("Buffering…");watchDirectStall();}
+});
+video.addEventListener("stalled",watchDirectStall);
+video.addEventListener("ended",()=>{directPlayWanted=false;clearStall();});
+video.addEventListener("error",()=>{
+ const e=video.error;
+ if(!started||preparing||!e)return;
+ clearStall();
+ if(usingDirect()&&(e.code===3||e.code===4)){useCompatiblePlayback();return;}
+ // Some HLS clients reject the first live playlist before enough segments exist.
+ if(shortPlaylistUrl&&e.code===4&&!needsPlayGesture){
+  msg("Preparing playback…");prepareHls(shortPlaylistUrl,hlsSerial,true);return;
+ }
+ msg(`Playback failed (browser error ${e.code}). `+(lastReport?"Open Playback details.":"Check /transcoder-status."));
+ if(lastReport)playbackReport(lastReport);
+});
 seek.oninput=()=>{dragging=true;showControls();currentLabel.textContent=fmt(Number(seek.value));};
 seek.onchange=()=>{dragging=false;go(Number(seek.value));scheduleControlsHide();};
-video.addEventListener("timeupdate",()=>{if(dragging)return;const t=Math.min(totalDuration,logicalTime());seek.value=t;currentLabel.textContent=fmt(t);});
+video.addEventListener("timeupdate",()=>{
+ if(shortPlaylistUrl&&video.currentTime>0&&!video.error)shortPlaylistUrl=null;
+ if(started&&usingDirect()&&!video.error){
+  if(directSeekAt===null)logicalOffset=video.currentTime||0;
+  noteDirectProgress();
+ }
+ if(dragging)return;const t=Math.min(totalDuration,logicalTime());seek.value=t;currentLabel.textContent=fmt(t);
+});
 volume.oninput=()=>{video.volume=Number(volume.value);showControls();};
 fullscreenTop.onclick=toggleFullscreen;
 const enterVr=document.getElementById('enterVr'),vrShell=document.getElementById('vrShell');
@@ -225,7 +324,7 @@ if(enterVr){
  enterVr.onclick=()=>globalThis.lanstreamVr.start({
   time:logicalTime(),volume:video.volume,
   beforeStart(){
-   ++hlsSerial;hlsPreparation?.abort();preparing=false;started=false;hlsResumeAt=directSeekAt=null;
+   ++hlsSerial;clearStall();directPlayWanted=false;hlsPreparation?.abort();preparing=false;started=false;hlsResumeAt=directSeekAt=null;
    video.pause();video.removeAttribute('src');video.load();clearControlsTimer();
    playerShell.hidden=true;vrShell.hidden=false;
   },
@@ -242,7 +341,7 @@ document.querySelectorAll('input[name="qualityMode"]').forEach(radio=>{
  radio.addEventListener("change",()=>{
   showControls();if(!radio.checked)return;
   const wantLow=radio.value==="low";if(wantLow===lowBandwidth)return;
-  const t=logicalTime(),wasStarted=started;lowBandwidth=wantLow;started=false;logicalOffset=0;if(wasStarted)start(t);
+  const t=logicalTime(),wasStarted=started;lowBandwidth=wantLow;started=false;logicalOffset=t;if(wasStarted)start(t);
  });
 });
 if(audioSelect)audioSelect.onchange=()=>{showControls();if(started&&!usingDirect())go(logicalTime());};

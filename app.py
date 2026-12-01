@@ -647,7 +647,7 @@ def _run_probe(path: Path, *, runner=None) -> dict[str, Any]:
         "stream_tags=language,title",
         "-of", "json", str(path),
     ]
-    proc = (runner or subprocess.run)(cmd, capture_output=True, text=True, timeout=30,
+    proc = (runner or subprocess.run)(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                           stdin=subprocess.DEVNULL,
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     if proc.returncode:
@@ -1884,6 +1884,8 @@ def player(root_index, relpath):
         vr180_available=vr180_available, vr180_suggested=vr180_suggested,
         vr_projection=vr_projection, frame_rate=video.get('frame_rate', '0/1'),
         hls_token=secrets.token_hex(16),
+        even_dimensions=all(isinstance(size, int) and size > 0 and size % 2 == 0
+                            for size in (video.get('width'), video.get('height'))),
     )
 
 
@@ -2152,6 +2154,8 @@ def transcode_command(
     start: float,
     low: bool = False,
     hls_dir: Path | None = None,
+    *,
+    even_dimensions: bool = False,
 ) -> list[str]:
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error"]
     if hls_dir is not None:
@@ -2244,6 +2248,10 @@ def transcode_command(
             if option in cmd:
                 position = cmd.index(option)
                 del cmd[position:position + 2]
+    elif not even_dimensions:
+        # Older clients have no dimension hint. Let the filter round up at decode time.
+        position = cmd.index('-vf') + 1
+        cmd[position] = 'pad=ceil(iw/2)*2:ceil(ih/2)*2,' + cmd[position]
     if audio_index is not None:
         cmd += ['-c:a', 'aac', '-b:a', '128k' if low else '160k', '-ac', '2']
 
@@ -2316,13 +2324,15 @@ def transcode(root_index, relpath, hls=False):
             "No usable transcoder is available.\n" + transcoder["detail"],
             status=503, mimetype="text/plain"
         )
+    low = request.args.get('low') == '1'
+    even_dimensions = request.args.get('even') == '1'
     if hls:
-        low = request.args.get('low') == '1'
         stream = None
         try:
             stream = hls_streams.get(
-                stream_id, (str(source), transcoder['key'], start, audio_index, low),
-                lambda directory: transcode_command(transcoder['key'], source, audio_index, start, low, directory),
+                stream_id, (str(source), transcoder['key'], start, audio_index, low, even_dimensions),
+                lambda directory: transcode_command(transcoder['key'], source, audio_index, start, low, directory,
+                                                    even_dimensions=even_dimensions),
                 source=source, backend=transcoder['key'], start=start,
             )
             if request.args.get('prepare') == '1':
@@ -2358,11 +2368,20 @@ def transcode(root_index, relpath, hls=False):
         return Response('\n'.join(lines) + '\n', mimetype='application/vnd.apple.mpegurl',
                         headers={'Cache-Control': 'private, no-store'})
 
-    cmd = transcode_command(transcoder["key"], source, audio_index, start, low=request.args.get("low") == "1")
+    cmd = transcode_command(transcoder["key"], source, audio_index, start, low, even_dimensions=even_dimensions)
     app.logger.info("Starting %s transcode: %s", transcoder["label"], " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             stdin=subprocess.DEVNULL,
                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    stderr_tail = bytearray()
+
+    def drain_stderr():
+        # A full error pipe can block FFmpeg before it writes the next video chunk.
+        with proc.stderr as pipe:
+            while chunk := pipe.read(8192):
+                stderr_tail.extend(chunk)
+                del stderr_tail[:-4000]
+
     try:
         hls_streams.own_process(proc)
         stream_id = stream_tracker.start(
@@ -2371,9 +2390,13 @@ def transcode(root_index, relpath, hls=False):
             start_offset=start,
             detail=transcoder["label"],
         )
+        stderr_reader = threading.Thread(target=drain_stderr, name='mp4-stderr', daemon=True)
+        stderr_reader.start()
     except BaseException:
         from hls_streams import _stop_process
         _stop_process(proc)
+        if stream_id is not None:
+            stream_tracker.stop(stream_id)
         if proc.stdout:
             proc.stdout.close()
         if proc.stderr:
@@ -2397,18 +2420,22 @@ def transcode(root_index, relpath, hls=False):
         from hls_streams import _stop_process
         try:
             code = proc.poll()
+            if code is None and finished:
+                # stdout can reach EOF just before Windows publishes the exit code.
+                try:
+                    code = proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
             if code is None:
                 _stop_process(proc)
-            elif code and finished and proc.stderr:
-                stderr = proc.stderr.read()
+            stderr_reader.join(timeout=1)
+            if code and finished:
                 app.logger.error("FFmpeg transcode exited %s: %s", code,
-                                 stderr.decode("utf-8", "replace")[-4000:])
+                                 stderr_tail.decode("utf-8", "replace"))
         finally:
             stream_tracker.stop(stream_id)
             if proc.stdout:
                 proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
 
     response = Response(generate(), mimetype='video/mp4', headers={
         'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no',
@@ -2431,14 +2458,13 @@ def hls_segment(root_index, stream_id, relpath, filename):
         abort(404)
     try:
         stream = hls_streams.lookup(stream_id, source)
-        path = stream.wait_for(filename)
+        # FFmpeg publishes segments before listing them. A missing one may have rolled out.
+        path = stream.wait_for(filename, timeout=0)
+        response = send_file(path, mimetype='video/mp4', conditional=True)
     except ValueError:
         abort(400)
-    except (KeyError, FileNotFoundError):
+    except (KeyError, FileNotFoundError, TimeoutError):
         abort(404)
-    except TimeoutError:
-        abort(503)
-    response = send_file(path, mimetype='video/mp4', conditional=True)
     response.headers['Cache-Control'] = 'private, no-store'
     body = response.response
 

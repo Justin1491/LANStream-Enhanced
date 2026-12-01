@@ -8,14 +8,14 @@ const vm = require('node:vm');
 const template = fs.readFileSync(path.join(__dirname, '../templates/player.html'), 'utf8');
 const script = template.match(/<script>([\s\S]*?)<\/script>/)[1];
 
-function player(direct = true, nativeHls = false, fetcher = async () => ({ok:true, json:async () => ({state:'ready'})}), autoplay = true, vr = null) {
+function player(direct = true, nativeHls = false, fetcher = async () => ({ok:true, json:async () => ({state:'ready'})}), autoplay = true, vr = null, query = '') {
   const elements = {};
   for (const id of ['playerShell', 'video', 'playerMessage', 'playerControls', 'togglePlay',
     'back30', 'forward30', 'seek', 'currentLabel', 'volume', 'fullscreenTop',
-    'playbackDiagnostics', 'playbackReport']) {
+    'playbackDiagnostics', 'playbackReport', 'tryCompatible', 'audioSelect', 'subtitleSelect']) {
     const classes = new Set();
     elements[id] = Object.assign(new EventTarget(), {
-      paused: true,
+      paused: true, value:'',
       classList: {
         add: name => classes.add(name), remove: name => classes.delete(name),
         contains: name => classes.has(name),
@@ -25,18 +25,24 @@ function player(direct = true, nativeHls = false, fetcher = async () => ({ok:tru
       removeAttribute(name) { delete this[name]; },
     });
   }
+  elements.tryCompatible.hidden = true;
   if (vr) for (const id of ['enterVr', 'returnFromVr', 'vrShell']) elements[id] = {focus() {}};
   const qualityModes = ['normal', 'low'].map(value => Object.assign(new EventTarget(), {value, checked:false}));
   const document = Object.assign(new EventTarget(), {
     getElementById: id => elements[id] || null,
     querySelectorAll: () => qualityModes,
+    createElement: () => ({}),
   });
-  Object.assign(elements.video, {readyState:1, querySelectorAll:() => [], load() {},
+  let tracks=[];
+  Object.assign(elements.video, {readyState:1, currentTime:0, querySelectorAll:() => tracks.slice(), load() {},
+    appendChild(track) { tracks.push(track); track.remove=()=>{tracks=tracks.filter(item=>item!==track);}; },
     canPlayType: type => nativeHls && type === 'application/vnd.apple.mpegurl' ? 'maybe' : ''});
-  const window = Object.assign(new EventTarget(), {setTimeout, clearTimeout});
+  const window = Object.assign(new EventTarget(), {performance, setTimeout:(fn, ms) => setTimeout(fn, ms).unref(), clearTimeout});
   const context = vm.createContext({document, window, fetch:fetcher, AbortController, lanstreamVr:vr});
   vm.runInContext(script.replace('{{ "true" if native else "false" }}', String(direct))
     .replace('{{ autoplay|tojson }}', String(autoplay))
+    .replace(/{{ url_for\('transcoded_media'.*?}}/, JSON.stringify('/stream'+query))
+    .replace(/{{ url_for\('hls_media'.*?}}/, JSON.stringify('/hls'+query))
     .replace('{{ duration }}', '60').replace(/{{.*?}}/g, '"/fixture"'), context);
   return {document, window, qualityModes, ...elements};
 }
@@ -44,12 +50,16 @@ function player(direct = true, nativeHls = false, fetcher = async () => ({ok:tru
 test('Enter VR unloads 2D, blocks hidden shortcuts, and returns paused at the VR position', () => {
   let options, plays = 0, loads = 0;
   const p = player(true, false, undefined, true, {start(value) { options=value; value.beforeStart(); }});
+  const clock=stallClock(p);
   p.video.play = () => { plays++; return Promise.resolve(); };
   p.video.pause = () => { p.video.paused = true; };
   p.video.load = () => { loads++; };
   p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  assert.equal(clock.count(), 1);
   p.video.currentTime = 23;p.video.volume = 0.5;
   p.enterVr.onclick();
+  assert.equal(clock.count(), 0);
+  p.video.error={code:4};p.video.dispatchEvent(new Event('error'));p.video.error=null;
   assert.equal(options.time, 23);
   assert.equal(options.volume, 0.5);
   assert.equal(p.video.src, undefined);
@@ -195,8 +205,8 @@ for (const direct of [true, false]) {
   });
 }
 
-test('paused video does not report buffering and media failures retain their error', async () => {
-  const p = player();
+test('paused video does not report buffering and final transcoder failures retain their error', async () => {
+  const p = player(false);
   p.video.play = () => Promise.reject(Object.assign(new Error('Load replaced'), {name:'AbortError'}));
   p.window.dispatchEvent(new Event('DOMContentLoaded'));
   await new Promise(setImmediate);
@@ -279,6 +289,157 @@ test('direct metadata callback cannot seek or play a replacement stream', () => 
   p.video.dispatchEvent(new Event('loadedmetadata'));
   assert.equal(p.video.currentTime, 2);
   assert.equal(plays, before);
+});
+
+for (const nativeHls of [false, true]) {
+  test(`a rejected direct source gets one Normal ${nativeHls?'HLS':'MP4'} fallback at its pending seek`, async () => {
+    const requests=[];
+    const p=player(true, nativeHls, async url => {
+      requests.push(url);
+      return {ok:true, json:async()=>({state:'ready'})};
+    }, true, null, '?even=1');
+    let plays=0;
+    p.video.play=()=>{plays++;return Promise.resolve();};
+    p.video.readyState=0;
+    p.audioSelect.value='2';
+    p.subtitleSelect.value='3';
+    p.window.dispatchEvent(new Event('DOMContentLoaded'));
+    p.seek.value='12';p.seek.onchange();
+    assert.equal(p.video.src,'/fixture');
+    assert.equal(requests.length,0);
+    p.video.error={code:4};p.video.dispatchEvent(new Event('error'));
+    await new Promise(setImmediate);
+    assert.match(p.video.src,nativeHls?/^\/hls\?even=1&stream=.*&start=12&audio=2$/:/^\/stream\?even=1&start=12&audio=2$/);
+    assert.match(p.video.querySelectorAll('track')[0].src,/stream=3&start=12$/);
+    p.video.dispatchEvent(new Event('loadedmetadata'));
+    p.video.dispatchEvent(new Event('error'));
+    assert.equal(requests.length,nativeHls?1:0);
+    assert.equal(plays,1);
+    assert.match(p.playerMessage.textContent,/Playback failed \(browser error 4\)/);
+  });
+}
+
+test('a midstream decoder error resumes from the last observed frame and keeps compatible Normal after a quality change', () => {
+  const p=player();
+  p.video.play=()=>Promise.resolve();
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  p.video.currentTime=17;p.video.dispatchEvent(new Event('timeupdate'));
+  p.video.currentTime=0;p.video.error={code:3};
+  p.video.dispatchEvent(new Event('pause')); // A failed decoder can pause its own element.
+  p.video.dispatchEvent(new Event('error'));
+  assert.match(p.video.src,/^\/stream\?start=17&audio=$/);
+  for(const radio of [p.qualityModes[1],p.qualityModes[0]]){
+    radio.checked=true;radio.dispatchEvent(new Event('change'));
+  }
+  assert.match(p.video.src,/^\/stream\?start=17&audio=$/);
+});
+
+test('a failure while the viewer is paused defers the encoder until Play', () => {
+  const p=player();
+  p.video.play=()=>Promise.resolve();
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  p.video.currentTime=9;p.video.dispatchEvent(new Event('pause'));
+  p.video.error={code:3};p.video.dispatchEvent(new Event('error'));
+  assert.equal(p.video.src,'/fixture');
+  assert.match(p.playerMessage.textContent,/Tap Play/);
+  p.togglePlay.onclick();
+  assert.match(p.video.src,/^\/stream\?start=9&audio=$/);
+});
+
+test('a decoder failure after blocked autoplay waits for the viewer to press Play', async () => {
+  const p=player(),clock=stallClock(p);
+  p.video.play=()=>Promise.reject(Object.assign(new Error('Gesture required'),{name:'NotAllowedError'}));
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  await new Promise(setImmediate);
+  assert.equal(clock.count(),0);
+  p.video.error={code:4};p.video.dispatchEvent(new Event('error'));
+  assert.equal(p.video.src,'/fixture');
+  p.video.play=()=>Promise.resolve();
+  p.togglePlay.onclick();
+  assert.match(p.video.src,/^\/stream\?start=0&audio=$/);
+});
+
+function stallClock(p) {
+  let now=0,timer=null,arms=0;
+  p.window.performance={now:()=>now};
+  p.window.setTimeout=(fn,delay)=>{
+    assert.equal(timer,null);
+    arms++;
+    return timer={fn,at:now+delay};
+  };
+  p.window.clearTimeout=id=>{if(timer===id)timer=null;};
+  function advance(ms){
+    const end=now+ms;
+    while(timer&&timer.at<=end){const {fn,at}=timer;now=at;timer=null;fn();}
+    now=end;
+  }
+  return {advance,arms:()=>arms,count:()=>Number(timer!==null),expire:()=>advance(timer.at-now)};
+}
+
+test('a direct startup stuck before metadata offers compatible playback only on request', () => {
+  const p=player(), clock=stallClock(p);
+  let plays=0;
+  p.video.readyState=0;p.video.play=()=>{plays++;return Promise.resolve();};
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  p.video.dispatchEvent(new Event('stalled'));
+  p.seek.value='21';p.seek.onchange();
+  assert.equal(clock.count(),1);
+  assert.equal(p.tryCompatible.hidden,true);
+  clock.expire();
+  assert.equal(p.tryCompatible.hidden,false);
+  assert.equal(p.video.src,'/fixture');
+  assert.equal(plays,0);
+  p.tryCompatible.onclick();
+  assert.equal(p.tryCompatible.hidden,true);
+  assert.match(p.video.src,/^\/stream\?start=21&audio=$/);
+  assert.equal(plays,1);
+});
+
+test('brief or resolved stalls, manual pauses and network errors leave direct playback in place', () => {
+  const p=player(),clock=stallClock(p);
+  p.video.play=()=>Promise.resolve();
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  p.video.paused=false;p.video.readyState=4;p.video.dispatchEvent(new Event('playing'));
+  assert.equal(clock.count(),0);
+  p.video.dispatchEvent(new Event('waiting'));
+  p.video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(clock.count(),1,'An unchanged playback position is not recovery');
+  p.video.readyState=4;p.video.currentTime=1;p.video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(clock.count(),0);
+  assert.equal(p.tryCompatible.hidden,true);
+  p.video.dispatchEvent(new Event('waiting'));clock.expire();
+  assert.equal(p.tryCompatible.hidden,false);
+  p.video.paused=true;p.video.dispatchEvent(new Event('pause'));
+  assert.equal(p.tryCompatible.hidden,true);
+  p.video.dispatchEvent(new Event('stalled'));
+  assert.equal(clock.count(),0);
+  p.video.error={code:2};p.video.dispatchEvent(new Event('error'));
+  assert.equal(p.video.src,'/fixture');
+  assert.match(p.playerMessage.textContent,/Playback failed \(browser error 2\)/);
+});
+
+test('partial progress during buffering starts a full grace period from the last advance', () => {
+  const p=player(),clock=stallClock(p);
+  p.video.play=()=>Promise.resolve();
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  p.video.paused=false;p.video.readyState=2;p.video.dispatchEvent(new Event('playing'));
+  const arms=clock.arms();
+  for(let i=1;i<=12;i++){
+    clock.advance(1000);p.video.currentTime=i*0.05;p.video.dispatchEvent(new Event('timeupdate'));
+  }
+  assert.equal(clock.arms(),arms,'Progress updates extend the deadline without creating a timer per frame');
+  clock.advance(14999);
+  assert.equal(p.tryCompatible.hidden,true);
+  clock.advance(1);
+  assert.equal(p.tryCompatible.hidden,false);
+  p.video.currentTime=1;p.video.dispatchEvent(new Event('timeupdate'));
+  assert.equal(p.tryCompatible.hidden,true);
+  clock.advance(10000);p.video.currentTime=1.5; // Some browsers coalesce timeupdate events.
+  clock.advance(5000);
+  assert.equal(p.tryCompatible.hidden,true);
+  clock.advance(15000);
+  assert.equal(p.tryCompatible.hidden,false);
+  assert.equal(p.video.src,'/fixture');
 });
 
 test('native HLS uses a fresh stream for seeking and quality changes', async () => {
@@ -384,6 +545,37 @@ test('failed HLS startup shows the server failure without loading failed media',
   assert.match(p.playbackReport.textContent, /"exit_code": 3/);
   assert.equal(p.playbackDiagnostics.hidden, false);
 });
+
+for (const finalReport of [{running:true, segments:3}, {running:false, segments:2}]) {
+  test(`a rejected short HLS playlist retries the same encoder once (running=${finalReport.running})`, async () => {
+    const requests = [];
+    const reports = [{running:true, segments:1}, {running:true, segments:2}, finalReport];
+    const p = player(false, true, async url => {
+      requests.push(url);
+      const {running, segments} = reports.shift();
+      return {ok:true, json:async () => ({state:'ready', running, files:{segments}})};
+    });
+    let poll, plays = 0;
+    p.window.setTimeout = (callback, delay) => { if (delay === 1000) poll = callback; return 1; };
+    p.video.play = () => { plays++; return Promise.resolve(); };
+    p.window.dispatchEvent(new Event('DOMContentLoaded'));
+    await new Promise(setImmediate);
+    const original = p.video.src;
+    assert.equal(plays, 1, 'healthy clients can start after the first published segment');
+    p.video.error = {code:4};
+    p.video.dispatchEvent(new Event('error'));
+    await new Promise(setImmediate);
+    assert.equal(plays, 1);
+    poll();
+    await new Promise(setImmediate);
+    assert.equal(plays, 2);
+    assert.equal(p.video.src, original);
+    assert.deepEqual(requests, Array(3).fill(original + '&prepare=1'));
+    p.video.dispatchEvent(new Event('error'));
+    assert.equal(requests.length, 3);
+    assert.match(p.playerMessage.textContent, /Playback failed/);
+  });
+}
 
 for (const stalled of ['request', 'response body']) {
   test(`HLS preparation aborts a stalled ${stalled} at its deadline and Play can retry`, async () => {

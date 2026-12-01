@@ -75,13 +75,22 @@ as a playlist and short MP4 segments. This applies to MKV playback and to
 still play directly in Normal mode. Other browsers retain streamed MP4 delivery
 through URLs ending in `/video.mp4`. The original filename and media stay unchanged.
 
+If the browser rejects the original video or reports a decoding error, the player
+retries once using Normal-quality transcoding at the current position with the
+selected tracks. If direct playback stops advancing for 15 seconds, select
+**Try compatible playback** to make that switch yourself. If you paused the
+video, press **Play** when you want to resume.
+
 **Low Bandwidth** encodes H.264 at the configured size and bitrate, using Intel
 Quick Sync when selected. HLS delivery does not change the encoder. Select Low
 Bandwidth manually for a slower connection; this release does not automatically
 switch quality. Cellular access still requires a private VPN to the server.
 
 HLS encoders run near playback speed with a short temporary segment window.
-Safari waits for readiness before loading a generated playlist. **Playback
+The player loads the playlist as soon as its first segment is ready. If the
+browser rejects that short live playlist at startup, the player retries it once
+after three segments are ready or the clip finishes encoding. The retry reuses
+the running stream and its seek position. **Playback
 details** exposes scoped startup progress, errors and build/instance identity;
 see [Windows startup diagnostics](windows-playback-diagnostics.md) for the
 QSV-only diagnostic build and its remaining hardware acceptance.
