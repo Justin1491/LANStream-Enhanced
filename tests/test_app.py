@@ -266,6 +266,21 @@ class ExplorerRoutes(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
         self.assertNotIn(key, self.server.ACTIVE_PROBES)
 
+    def test_probe_decodes_utf8_track_titles(self):
+        import json
+        import subprocess
+        import sys
+        title = 'Áudio 日本語'
+        payload = json.dumps({'streams': [{'tags': {'title': title}}]}, ensure_ascii=False).encode('utf-8')
+
+        def run_probe(command, **options):
+            self.assertEqual(options['encoding'], 'utf-8')
+            return subprocess.run([sys.executable, '-c', f'import sys; sys.stdout.buffer.write({payload!r})'],
+                                  **options)
+
+        info = self.server._run_probe(self.root / 'Café Clip 2.mp4', runner=run_probe)
+        self.assertEqual(info['streams'][0]['tags']['title'], title)
+
     def test_probe_cache_still_rejects_files_with_pending_cleanup(self):
         from types import SimpleNamespace
         source = self.root / 'Café Clip 2.mp4'
@@ -711,22 +726,54 @@ class ExplorerRoutes(unittest.TestCase):
             self.assertIsNotNone(proc.returncode)
             self.assertTrue(proc.stdout.closed and proc.stderr.closed)
 
+    def test_streamed_mp4_drains_encoder_errors_and_logs_only_the_tail(self):
+        import sys
+        # A broken reader must fail this test without leaving a blocked child.
+        child = """
+import os, sys, threading
+watchdog = threading.Timer(5, lambda: os._exit(42))
+watchdog.daemon = True
+watchdog.start()
+os.write(1, b'first')
+sys.stderr.buffer.write(b'old message' + b'x' * 524288 + b'last message')
+sys.stderr.buffer.flush()
+os.write(1, b'last')
+sys.exit(17)
+"""
+        backend = {'ok': True, 'key': 'software', 'label': 'Software'}
+        tracker = self.server.StreamTracker()
+        with patch.object(self.server, 'stream_tracker', tracker), \
+             patch.object(self.server, 'selected_transcoder', return_value=backend), \
+             patch.object(self.server, 'transcode_command', return_value=[sys.executable, '-c', child]), \
+             self.assertLogs(self.server.app.logger, level='ERROR') as logs:
+            with self.client.get('/stream/0/Café Clip 2.mp4/video.mp4') as response:
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.data, b'firstlast')
+        self.assertEqual(tracker.snapshot(), [])
+        message = logs.records[-1].getMessage()
+        self.assertIn('exited 17', message)
+        self.assertTrue(message.endswith('last message'))
+        self.assertNotIn('old message', message)
+        self.assertLess(len(message), 4200)
+
     def test_transcoded_player_url_identifies_mp4_and_preserves_source_path(self):
         import io
         import json
         import re
         from unittest.mock import MagicMock
+        from urllib.parse import urlsplit
         source = self.root / 'Café clip.mp4.mkv'
         source.touch()
         info = {'streams': [
-            {'index': 0, 'codec_type': 'video', 'codec_name': 'hevc'},
+            {'index': 0, 'codec_type': 'video', 'codec_name': 'hevc', 'width': 1920, 'height': 1080},
             {'index': 1, 'codec_type': 'audio', 'codec_name': 'aac'},
         ], 'format': {'duration': '60'}}
         with patch.object(self.server, 'probe', return_value=info):
             page = self.client.get('/play/0/Café clip.mp4.mkv')
         match = re.search(rb'const transcodeBase=(.*);', page.data)
         stream_url = json.loads(match.group(1))
-        self.assertTrue(stream_url.endswith('/video.mp4'), stream_url)
+        self.assertTrue(urlsplit(stream_url).path.endswith('/video.mp4'), stream_url)
+        self.assertEqual(urlsplit(stream_url).query, 'even=1')
 
         for mode in ('', '&low=1'):
             with self.subTest(mode=mode):
@@ -734,12 +781,12 @@ class ExplorerRoutes(unittest.TestCase):
                 proc.stdout = io.BytesIO(b'fixture-mp4')
                 proc.stderr = io.BytesIO()
                 proc.poll.return_value = proc.returncode = 0
-                with patch.object(self.server, 'probe', return_value=info), \
+                with patch.object(self.server, 'probe', side_effect=AssertionError('Seek must reuse player dimensions')), \
                         patch.object(self.server, 'selected_transcoder', return_value={
                             'key': 'software', 'label': 'Software', 'ok': True,
                         }), patch.object(self.server.hls_streams, 'own_process') as own_process, \
                         patch.object(self.server.subprocess, 'Popen', return_value=proc) as popen:
-                    response = self.client.get(stream_url + '?start=12.5&audio=1' + mode)
+                    response = self.client.get(stream_url + '&start=12.5&audio=1' + mode)
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.content_type, 'video/mp4')
                     self.assertEqual(response.data, b'fixture-mp4')
@@ -749,6 +796,7 @@ class ExplorerRoutes(unittest.TestCase):
                     self.assertEqual(command[command.index('-i') + 1], str(source.resolve()))
                     self.assertEqual(command[command.index('-c:v') + 1], 'libx264')
                     self.assertEqual(command[command.index('-ss') + 1], '12.500')
+                    self.assertNotIn('pad=', command[command.index('-vf') + 1])
                     self.assertIn('0:1', command)
         self.assertEqual(self.server.app.test_client().get(stream_url).status_code, 302)
         self.assertEqual(self.client.get('/stream/0/Private/Hidden.mp4/video.mp4').status_code, 404)
@@ -785,6 +833,34 @@ class ExplorerRoutes(unittest.TestCase):
                 self.assertEqual(command[command.index('-b:v') + 1], '2M')
                 if '-rc' in command:
                     self.assertNotEqual(command[command.index('-rc') + 1], 'cqp')
+
+    def test_player_marks_even_dimensions_from_existing_probe_for_both_stream_urls(self):
+        import json
+        import re
+        from urllib.parse import urlsplit
+        for width, height, expected_query in [(320, 240, 'even=1'), (321, 240, ''), (320, 241, ''), (0, None, '')]:
+            with self.subTest(width=width, height=height):
+                info = {'streams': [{'codec_type': 'video', 'codec_name': 'hevc', 'width': width, 'height': height}]}
+                with patch.object(self.server, 'probe_with_saved_duration', return_value=info) as probe:
+                    page = self.client.get('/play/0/Café Clip 2.mp4').get_data(as_text=True)
+                probe.assert_called_once()
+                for base in ('transcodeBase', 'hlsBase'):
+                    url = json.loads(re.search(r'const ' + base + r'=(.*);', page).group(1))
+                    self.assertEqual(urlsplit(url).query, expected_query)
+
+    def test_padding_only_for_normal_transcodes_without_known_even_dimensions(self):
+        for backend, expected_filter in [('software', 'format=yuv420p'), ('qsv', 'format=nv12'),
+                                         ('nvenc', 'format=nv12'), ('amf', 'format=nv12'),
+                                         ('vaapi', 'format=nv12,hwupload')]:
+            with self.subTest(backend=backend):
+                params = (backend, self.root / 'clip.mkv', None, 0)
+                for directory in (None, self.work / 'hls-pad'):
+                    even = self.server.transcode_command(*params, hls_dir=directory, even_dimensions=True)
+                    self.assertEqual(even[even.index('-vf') + 1], expected_filter)
+                    odd = self.server.transcode_command(*params, hls_dir=directory)
+                    self.assertEqual(odd[odd.index('-vf') + 1], 'pad=ceil(iw/2)*2:ceil(ih/2)*2,' + expected_filter)
+                    low = self.server.transcode_command(*params, low=True, hls_dir=directory)
+                    self.assertNotIn('pad=', low[low.index('-vf') + 1])
 
     def test_hls_commands_keep_qsv_low_bitrate_and_software_encoding(self):
         directory = self.work / 'hls-command'
@@ -834,11 +910,12 @@ class ExplorerRoutes(unittest.TestCase):
         (self.root / 'clip.mkv').touch()
         streams = HLSStreams(self.work / 'hls-preparation', self.server.stream_tracker)
         token = 'c' * 32 + '-1'
-        url = '/hls/0/clip.mkv/index.m3u8?stream=' + token + '&start=0&audio=1'
+        url = '/hls/0/clip.mkv/index.m3u8?even=1&stream=' + token + '&start=0&audio=1'
         commands = []
 
-        def command(backend, source, audio, start, low, directory):
+        def command(backend, source, audio, start, low, directory, *, even_dimensions):
             commands.append(backend)
+            self.assertTrue(even_dimensions)
             # A controlled publisher, not a software encoder. Release it only after
             # the first readiness request has returned to the browser.
             code = ("import pathlib,sys,time; p=pathlib.Path(sys.argv[1]); "
@@ -956,6 +1033,13 @@ class ExplorerRoutes(unittest.TestCase):
                 self.assertEqual(self.client.get(segment_url.replace('/clip.mkv/', '/Private/Hidden.mp4/')).status_code, 404)
                 self.assertEqual(self.client.get(segment_url.replace('segment000000.m4s', 'stderr.log')).status_code, 404)
                 self.assertEqual(self.client.get(playlist_url.replace(token, '../bad')).status_code, 400)
+                with patch.object(self.server, 'send_file', side_effect=FileNotFoundError):
+                    self.assertEqual(self.client.get(segment_url).status_code, 404)
+                # The client read the playlist before FFmpeg rolled this segment out.
+                Path(command[-1]).with_name('segment000000.m4s').unlink()
+                proc.poll.return_value = None
+                with patch('hls_streams.time.sleep', side_effect=AssertionError('Waited for an expired segment')):
+                    self.assertEqual(self.client.get(segment_url).status_code, 404)
                 proc.poll.return_value = 3
                 with patch.object(self.server.app.logger, 'error') as log:
                     self.assertEqual(self.client.get(playlist_url).status_code, 503)

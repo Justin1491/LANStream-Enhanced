@@ -53,6 +53,7 @@ html,body{min-height:100%;background:var(--bg)!important;color:var(--text)!impor
   background:rgba(0,0,0,.2);
 }
 .player-message.hidden{display:none}
+#tryCompatible{position:absolute;top:calc(50% + 1.25rem);max-width:100%;min-height:44px}
 .player-controls{
   width:100%;display:grid;gap:8px;padding:8px 12px 10px;background:#0b0f14;
   border-top:1px solid var(--border);transition:opacity .2s ease,transform .2s ease;

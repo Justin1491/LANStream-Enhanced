@@ -108,7 +108,7 @@ The VR controls follow Meta’s guidance for [WebXR Media Layers](https://develo
 
 Video metadata is remembered in server memory for up to five minutes to avoid repeated FFprobe work when opening the same file. File identity, size, or timestamp changes trigger a new probe; restarting the server clears the cache.
 
-- **Normal** preserves the normal playback profile.
+- **Normal** plays compatible files directly. If the browser rejects a video or cannot decode it, the player retries once at the current position using the server’s Normal-quality transcode. If direct playback stalls for 15 seconds, **Try compatible playback** lets you request the same fallback.
 - **Low Bandwidth** applies a configurable resolution and bitrate. Defaults are `854x480` and `2M`; change `low_bandwidth_resolution` and `low_bandwidth_bitrate` in `config.txt` and restart. Quality is selected manually.
 - **Native HLS delivery** serves generated playback to browsers such as Safari using playlists and short MP4 segments, including Low Bandwidth playback. Other browsers retain streamed MP4 delivery.
 - **Playback details** shows startup progress, errors, and build/instance identity. Visit `/transcoder-status` for the selected backend and encoder capability-test results.
