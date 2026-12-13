@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import launcher
+from waitress.buffers import TempfileBasedBuffer
 
 
 class LauncherTests(unittest.TestCase):
@@ -44,7 +45,8 @@ class LauncherTests(unittest.TestCase):
             server = create(*args, **kwargs)
             servers.append(server)
             return server
-        with self.assertNoLogs('waitress', level='ERROR'), \
+        with patch('waitress.buffers.TempfileBasedBuffer', wraps=TempfileBasedBuffer) as spills, \
+             self.assertNoLogs('waitress', level='ERROR'), \
              patch.dict('sys.modules', app=module), \
              patch.object(launcher, 'create_http_server', side_effect=bind):
             worker = threading.Thread(target=launcher.main, kwargs=dict(stop_event=stop, on_ready=ready.set))
@@ -66,6 +68,7 @@ class LauncherTests(unittest.TestCase):
                     worker.join(3)
                     self.assertFalse(worker.is_alive(), 'Exit did not wake the blocked HTTP worker')
                     self.assertTrue(closed.wait(1), 'Response generator did not close')
+                    spills.assert_not_called()
                 finally:
                     client.close()
                     worker.join(8)

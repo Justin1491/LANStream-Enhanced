@@ -22,6 +22,14 @@
     if (!video.hasAttribute('src')) video.src = video.dataset.src;
   }
 
+  function bufferedAhead() {
+    const ranges = video.buffered, at = video.currentTime;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= at && at <= ranges.end(i)) return ranges.end(i) - at;
+    }
+    return 0;
+  }
+
   function showNativePlayback(message = fullscreenHint) {
     if (embeddedVideo && !integration) return;
     if (projection?.value === 'fisheye') {
@@ -87,9 +95,56 @@
     let handTracking = supportsHands(), lastHand;
     let panel, inverse, showAtView = true, hideAt = 0, drawn = '', scrub, aimSource;
     let submitted = !movieLayer, drag, placed = false;
+    let lastWait = -Infinity, waiting = false, refillUntil = 0, nextSample = 0, bufferLabel = '';
+    function playing() {
+      if (!video.paused) { waiting = false; refillUntil = 0; }
+    }
+    function resetBuffering() {
+      waiting = false;
+      refillUntil = 0;
+      lastWait = -Infinity;
+    }
+    function resume() {
+      video.play().catch(error => {
+        if (session === active && error.name !== 'AbortError' && error.name !== 'NotAllowedError') reportPlaybackError();
+      });
+    }
+    function seekTo(at) {
+      const wasRefilling = refillUntil;
+      resetBuffering();
+      video.currentTime = at;
+      if (wasRefilling) resume();
+    }
+    function onWait() {
+      if (waiting || video.paused || video.seeking || video.ended || video.error ||
+          !video.buffered || bufferedAhead() >= 1 || (active.visibilityState && active.visibilityState !== 'visible')) return;
+      waiting = true;
+      const now = performance.now();
+      // Let the browser recover isolated stalls. Refill only after repeated starvation.
+      if (now - lastWait < 15000) {
+        refillUntil = now + 8000;
+        nextSample = 0;
+        video.pause();
+        if (placed) hideAt = refillUntil;
+        else showAtView = true;
+      }
+      lastWait = now;
+    }
+    const preload = video.preload;
+    video.preload = 'auto';
+    video.addEventListener('waiting', onWait);
+    video.addEventListener('playing', playing);
+    video.addEventListener('seeking', resetBuffering);
+    active.addEventListener('end', () => {
+      video.preload = preload;
+      video.removeEventListener('waiting', onWait);
+      video.removeEventListener('playing', playing);
+      video.removeEventListener('seeking', resetBuffering);
+    }, { once: true });
     if (!movieLayer) active.updateRenderState({ layers: [overlay.layer] });
     active.addEventListener('visibilitychange', () => {
       if (active.visibilityState === 'visible') return;
+      resetBuffering();
       // Give the system menu the view and cancel any unfinished seek.
       hideAt = 0;
       showAtView = false;
@@ -188,7 +243,7 @@
       const elapsed = scrub?.time ?? video.currentTime;
       const duration = Number.isFinite(video.duration) ? video.duration : 0;
       const position = Math.round(timelineStart + (duration ? (timelineEnd - timelineStart) * elapsed / duration : 0));
-      const state = [hover, video.paused, Math.floor(elapsed), duration, position, hands.checked].join('|');
+      const state = [hover, video.paused, Math.floor(elapsed), duration, position, hands.checked, bufferLabel].join('|');
       if (state === drawn) return;
       drawn = state;
       paint.clearRect(0, 0, panelWidth, panelHeight);
@@ -204,6 +259,10 @@
       paint.font = '400 18px system-ui';
       paint.fillText(timeLabel(elapsed), 53, timelineY);
       paint.fillText(timeLabel(duration), 588, timelineY);
+      if (bufferLabel) {
+        paint.font = '400 15px system-ui';
+        paint.fillText(bufferLabel, panelWidth / 2, 115);
+      }
       paint.lineWidth = 6;
       paint.lineCap = 'round';
       paint.beginPath();
@@ -280,7 +339,7 @@
         drag = { source, distance: hit.distance, offset: point.map((v, i) => panel.matrix[12 + i] - v) };
         placed = true;
       } else if (action === 'seek' && seekable) scrub = { source, time: seekTime(hit) };
-      else if (action === 'play') togglePlayback();
+      else if (action === 'play') { resetBuffering(); togglePlayback(); }
       else if (action === 'exit') active.end().catch(() => {});
       else if (action === 'hands' && handTracking) {
         hands.checked = !hands.checked;
@@ -289,7 +348,7 @@
           handMenu = false;
         }
       } else if ((action === 'back' || action === 'forward') && seekable) {
-        video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + (action === 'back' ? -15 : 15)));
+        seekTo(Math.min(video.duration, Math.max(0, video.currentTime + (action === 'back' ? -15 : 15))));
       }
       hideAt = handMenu ? Infinity : now + 5000;
     }
@@ -370,7 +429,7 @@
       if (drag?.source === source) movePanel(event.frame);
       if (!scrub || scrub.source !== source || (isHand(source) && !hands.checked)) return;
       const hit = panelHit(event.frame, source);
-      video.currentTime = hit ? seekTime(hit) : scrub.time;
+      seekTo(hit ? seekTime(hit) : scrub.time);
     });
     active.addEventListener('selectend', event => {
       const now = performance.now();
@@ -408,8 +467,19 @@
         }
         for (const source of handGestures.keys()) updateHand(source, xrFrame, time);
         const pendingHand = Array.from(handGestures.values()).some(gesture => gesture.visible && !gesture.toggled);
-        if (!scrub && !drag && !pendingHand && hideAt && time >= hideAt) {
+        if (!refillUntil && !scrub && !drag && !pendingHand && hideAt && time >= hideAt) {
           hideAt = 0;
+        }
+        if ((hideAt || refillUntil) && time >= nextSample && video.buffered) {
+          nextSample = time + 250;
+          const ahead = bufferedAhead();
+          if (refillUntil && (ahead >= 5 || time >= refillUntil || video.currentTime + ahead >= video.duration - 0.05)) {
+            refillUntil = 0;
+            if (video.paused && !video.ended && !video.error && !video.seeking) resume();
+          }
+          const dropped = video.getVideoPlaybackQuality?.().droppedVideoFrames;
+          bufferLabel = (refillUntil ? 'Buffering' : 'Buffered') + ' ' + Math.floor(ahead) + 's' +
+            (Number.isFinite(dropped) ? '  ·  ' + dropped + ' dropped frames' : '');
         }
         if (drag) movePanel(xrFrame);
         if (scrub) {

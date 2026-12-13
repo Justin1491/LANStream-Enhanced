@@ -124,6 +124,70 @@ function player({ supported = true, rejectSession = false, mode = 'equirect', me
   };
 }
 
+async function bufferingMovie() {
+  const p = player();
+  await p.ready();
+  p.enter.dispatchEvent(new Event('click'));
+  await p.ready();
+  const video = p.video;
+  let end = 20;
+  video.buffered = {length:2, start:i => i ? 60 : 10, end:i => i ? 90 : end};
+  video.getVideoPlaybackQuality = () => ({droppedVideoFrames:3});
+  p.frame(100);
+  video.dispatchEvent(new Event('waiting'));
+  video.dispatchEvent(new Event('waiting'));
+  assert.equal(video.paused, false, 'one interruption is left to the browser');
+  video.dispatchEvent(new Event('playing'));
+  p.frame(1100);
+  video.dispatchEvent(new Event('waiting'));
+  return {...p, bufferUntil(value) {end=value;}};
+}
+
+test('repeated VR stalls refill only the contiguous buffer and preserve original playback', async () => {
+  const p = await bufferingMovie();
+  assert.equal(p.video.paused, true);
+  p.bufferUntil(21);
+  p.frame(1500);
+  assert.ok(p.labels.some(text => /Buffering.*1s.*3 dropped/.test(text)));
+  assert.equal(p.video.paused, true);
+  p.bufferUntil(25);
+  p.frame(2100);
+  assert.equal(p.video.paused, false);
+  assert.equal(p.video.src, '/media/sample.mp4');
+  assert.equal(p.video.currentTime, 20);
+});
+
+test('VR skips the refill for well-buffered playback and resumes a seek during refill', async () => {
+  const p = await bufferingMovie();
+  p.select('selectstart', 282);
+  assert.equal(p.video.currentTime, 35);
+  assert.equal(p.video.paused, false);
+  p.bufferUntil(42);
+  for (let i = 0; i < 2; i++) {
+    p.video.dispatchEvent(new Event('playing'));
+    p.video.dispatchEvent(new Event('waiting'));
+    assert.equal(p.video.paused, false);
+  }
+});
+
+test('VR refill has a deadline and respects manual controls, focus loss and session exit', async () => {
+  for (const action of ['timeout', 'play', 'focus', 'exit']) {
+    const p = await bufferingMovie();
+    assert.equal(p.video.paused, true);
+    if (action === 'play') {
+      p.select('selectstart', 181);
+      assert.equal(p.video.paused, false);
+      p.select('selectstart', 181);
+    } else if (action === 'focus') {
+      p.active.visibilityState = 'visible-blurred';
+      p.active.dispatchEvent(new Event('visibilitychange'));
+      p.active.visibilityState = 'visible';
+    } else if (action === 'exit') await p.active.end();
+    p.frame(10000);
+    assert.equal(p.video.paused, action !== 'timeout', action);
+  }
+});
+
 test('VR180 issues one overlay with an icon panel, a shared ray and hit, and a release-to-seek timeline', async () => {
   const fixture = player();
   const { video, stage, enter, hands, handsChoice, active, overlayLayer, labels, icons,

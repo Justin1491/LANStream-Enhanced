@@ -104,6 +104,8 @@ Hand input is on by default. To use controllers only, open the headset icon and 
 
 On Quest 3, LANStream loads the ringless Touch Plus models for the controller profile reported by the browser. The panel uses the headset's native projection scale when available. Opening a system menu that takes XR focus dismisses LANStream's panel. Pull the trigger after returning to the movie to show it again.
 
+**If VR180 keeps stopping**, pull the trigger to check the buffered seconds and dropped frame count. The immersive player uses the original MP4 regardless of the regular player's Low Bandwidth setting. After two low-buffer interruptions within 15 seconds, it pauses to build up to five seconds of video and tries to resume after at most eight seconds. Press Play to resume sooner. If the buffer repeatedly empties, check Wi-Fi and server delivery. If several seconds stay buffered while dropped frames climb, try a lower-resolution side-by-side copy at the original frame rate.
+
 The VR controls follow Meta’s guidance for [WebXR Media Layers](https://developers.meta.com/vr/documentation/web/webxr-layers/), [controller grip and target-ray poses](https://developers.meta.com/vr/documentation/iwsdk/concepts/xr-input/xr-origin/), and [trigger and pinch input](https://developers.meta.com/vr/design/interactions-input-mappings/).
 
 Video metadata is remembered in server memory for up to five minutes to avoid repeated FFprobe work when opening the same file. File identity, size, or timestamp changes trigger a new probe; restarting the server clears the cache.

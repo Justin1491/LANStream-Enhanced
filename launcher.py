@@ -22,15 +22,17 @@ def local_ip() -> str:
 
 
 def create_http_server(application, host, port, *, socket_map=None):
+    # Apply backpressure before Waitress spills the next 1 MiB media chunk to disk.
+    options = dict(threads=8, map=socket_map, outbuf_high_watermark=4 * 1024**2, outbuf_overflow=6 * 1024**2)
     if os.name != 'nt':
-        return create_server(application, host=host, port=port, threads=8, map=socket_map)
+        return create_server(application, host=host, port=port, **options)
     # Waitress enables SO_REUSEADDR. On Windows that can let a second process
     # share a live port and make localhost/LAN requests hit different instances.
     listener = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         listener.bind((host, port))
-        return create_server(application, sockets=[listener], threads=8, map=socket_map)
+        return create_server(application, sockets=[listener], **options)
     except BaseException:
         listener.close()
         raise
