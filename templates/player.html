@@ -15,7 +15,10 @@
 <button id="fullscreenTop" type="button" aria-label="Enter fullscreen">Fullscreen</button>
 </div>
 <div class="video-stage" id="videoStage"><video id="video" playsinline preload="metadata"></video>
+<div class="player-feedback">
 <div id="playerMessage" class="player-message" role="status">{% if autoplay %}Starting playback…{% else %}Tap Play to start playback.{% endif %}</div>
+<details id="playbackDiagnostics" hidden><summary>Playback details</summary><pre id="playbackReport"></pre></details>
+</div>
 <button id="tryCompatible" type="button" hidden>Try compatible playback</button></div>
 <div class="player-controls" id="playerControls">
 <div class="player-seek-row">
@@ -64,7 +67,6 @@
 </div>
 </div>
 </div>
-<details id="playbackDiagnostics" hidden><summary>Playback details</summary><pre id="playbackReport"></pre></details>
 {% if vr180_available %}
 <div id="vrShell" class="player-shell" hidden>
 <div class="player-top"><button id="returnFromVr" type="button">Return to player</button><div class="player-title">{{ filename }}</div>
@@ -78,10 +80,12 @@
 {% endif %}
 <script>
 const nativePlayback={{ "true" if native else "false" }};
+const vrSuggested={{ (vr180_available and vr180_suggested)|tojson }};
 const autoplay={{ autoplay|tojson }};
 const totalDuration={{ duration }};
 const playerShell=document.getElementById("playerShell"),
  video=document.getElementById("video"), message=document.getElementById("playerMessage"),
+ diagnostics=document.getElementById("playbackDiagnostics"),
  playerControls=document.getElementById("playerControls"), tryCompatible=document.getElementById("tryCompatible"),
  togglePlay=document.getElementById("togglePlay"), back30=document.getElementById("back30"),
  forward30=document.getElementById("forward30"), seek=document.getElementById("seek"),
@@ -103,7 +107,17 @@ function fmt(sec){sec=Math.max(0,Math.floor(sec||0));const h=Math.floor(sec/3600
 function usingDirect(){return nativePlayback&&!lowBandwidth&&!compatiblePlayback;}
 function logicalTime(){return !started||preparing?logicalOffset:usingDirect()?(directSeekAt??(video.currentTime||0)):logicalOffset+(video.currentTime||0);}
 function audio(){return audioSelect?audioSelect.value:"";}
-function msg(t){message.textContent=t;message.classList.toggle("hidden",!t);}
+let played2D=false,vrReady=false,startupError="";
+function msg(t){
+ startupError="";diagnostics.hidden=true;
+ message.textContent=t;message.classList.toggle("hidden",!t);
+}
+function playbackFailure(t,offerVr=false){
+ const suggest=offerVr&&vrSuggested&&!played2D;
+ msg(suggest&&vrReady?"This may be a VR180 video. Select Enter VR to try the original file.":t);
+ if(suggest)startupError=t;
+ diagnostics.hidden=!(lastReport||suggest);
+}
 function playButton(playing){const label=playing?"Pause":"Play";togglePlay.setAttribute("aria-label",label);togglePlay.setAttribute("title",label);}
 function clearStall(){
  if(stallWatch){window.clearTimeout(stallWatch.timer);stallWatch=null;}
@@ -163,8 +177,7 @@ function subtitles(start){
 }
 function playbackReport(report){
  lastReport=report;
- const details=document.getElementById('playbackDiagnostics'),output=document.getElementById('playbackReport');
- details.hidden=false;
+ const output=document.getElementById('playbackReport');
  output.textContent=JSON.stringify({server:report,browser:{readyState:video.readyState,
   width:video.videoWidth||0,height:video.videoHeight||0,error:video.error?video.error.code:null}},null,2);
 }
@@ -181,7 +194,7 @@ async function prepareHls(url,generation,retryShortPlaylist=false){
    if(generation!==hlsSerial)return;
    playbackReport(report);
    if(!response.ok||report.state==='failed'){
-    preparing=false;msg('The server encoder failed to start playback. Open Playback details for the failure.');return;
+    preparing=false;playbackFailure('The server encoder failed to start playback. Open Playback details for the failure.',report.state==='failed');return;
    }
    const shortLivePlaylist=report.running&&report.files?.segments<3;
    if(report.state==='ready'&&!(retryShortPlaylist&&shortLivePlaylist)){
@@ -192,8 +205,8 @@ async function prepareHls(url,generation,retryShortPlaylist=false){
    await new Promise(resolve=>window.setTimeout(resolve,1000));
   }
  }catch(_){
-  if(generation===hlsSerial){preparing=false;msg(controller.signal.aborted
-   ?'The server has not published a playable stream after 90 seconds. Open Playback details.'
+  if(generation===hlsSerial){preparing=false;playbackFailure(controller.signal.aborted
+   ?'The server has not published a playable stream after 90 seconds.'+(lastReport?' Open Playback details.':'')
    :'Unable to check playback startup. Reload the page and try again.');}
  }finally{window.clearTimeout(timeout);if(hlsPreparation===controller)hlsPreparation=null;}
 }
@@ -280,6 +293,7 @@ tryCompatible.onclick=()=>{if(!tryCompatible.hidden&&usingDirect()&&directPlayWa
 back30.onclick=()=>{showControls();go(logicalTime()-30);};
 forward30.onclick=()=>{showControls();go(logicalTime()+30);};
 video.addEventListener("playing",()=>{
+ if(started)played2D=true;
  clearStall();
  if(usingDirect()&&video.readyState<3)watchDirectStall();
  needsPlayGesture=false;msg("");playButton(true);scheduleControlsHide();
@@ -308,8 +322,8 @@ video.addEventListener("error",()=>{
  if(shortPlaylistUrl&&e.code===4&&!needsPlayGesture){
   msg("Preparing playback…");prepareHls(shortPlaylistUrl,hlsSerial,true);return;
  }
- msg(`Playback failed (browser error ${e.code}). `+(lastReport?"Open Playback details.":"Check /transcoder-status."));
- if(lastReport)playbackReport(lastReport);
+ playbackFailure(`Playback failed (browser error ${e.code}). `+(lastReport?"Open Playback details.":"Check /transcoder-status."),e.code===3||e.code===4);
+ if(lastReport||startupError)playbackReport(lastReport);
 });
 seek.oninput=()=>{dragging=true;showControls();currentLabel.textContent=fmt(Number(seek.value));};
 seek.onchange=()=>{dragging=false;go(Number(seek.value));scheduleControlsHide();};
@@ -325,6 +339,10 @@ volume.oninput=()=>{video.volume=Number(volume.value);showControls();};
 fullscreenTop.onclick=toggleFullscreen;
 const enterVr=document.getElementById('enterVr'),vrShell=document.getElementById('vrShell');
 if(enterVr){
+ enterVr.addEventListener('vravailability',event=>{
+  vrReady=event.detail;
+  if(startupError)playbackFailure(startupError,true);
+ });
  enterVr.onclick=()=>globalThis.lanstreamVr.start({
   time:logicalTime(),volume:video.volume,
   beforeStart(){

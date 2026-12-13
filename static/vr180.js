@@ -95,7 +95,8 @@
     let handTracking = supportsHands(), lastHand;
     let panel, inverse, showAtView = true, hideAt = 0, drawn = '', scrub, aimSource;
     let submitted = !movieLayer, drag, placed = false;
-    let lastWait = -Infinity, waiting = false, refillUntil = 0, nextSample = 0, bufferLabel = '';
+    const seekBuffer = 2;
+    let lastWait = -Infinity, waiting = false, refillUntil = 0, refillTarget = 5, nextSample = 0, bufferLabel = '';
     function playing() {
       if (!video.paused) { waiting = false; refillUntil = 0; }
     }
@@ -115,13 +116,17 @@
       video.currentTime = at;
       if (wasRefilling) resume();
     }
-    function onWait() {
-      if (waiting || video.paused || video.seeking || video.ended || video.error ||
-          !video.buffered || bufferedAhead() >= 1 || (active.visibilityState && active.visibilityState !== 'visible')) return;
+    function onLowBuffer(event) {
+      const jumped = event.type === 'seeked';
+      if ((!jumped && waiting) || video.paused || video.seeking || video.ended || video.error ||
+          !video.buffered || (active.visibilityState && active.visibilityState !== 'visible')) return;
+      const ahead = bufferedAhead();
+      if (ahead >= (jumped ? seekBuffer : 1) || video.currentTime + ahead >= video.duration - 0.05) return;
       waiting = true;
       const now = performance.now();
-      // Let the browser recover isolated stalls. Refill only after repeated starvation.
-      if (now - lastWait < 15000) {
+      // A completed seek can have just one frame ready. Refill before the first restart.
+      if (jumped || now - lastWait < 15000) {
+        refillTarget = jumped ? seekBuffer : 5;
         refillUntil = now + 8000;
         nextSample = 0;
         video.pause();
@@ -132,12 +137,14 @@
     }
     const preload = video.preload;
     video.preload = 'auto';
-    video.addEventListener('waiting', onWait);
+    video.addEventListener('waiting', onLowBuffer);
+    video.addEventListener('seeked', onLowBuffer);
     video.addEventListener('playing', playing);
     video.addEventListener('seeking', resetBuffering);
     active.addEventListener('end', () => {
       video.preload = preload;
-      video.removeEventListener('waiting', onWait);
+      video.removeEventListener('waiting', onLowBuffer);
+      video.removeEventListener('seeked', onLowBuffer);
       video.removeEventListener('playing', playing);
       video.removeEventListener('seeking', resetBuffering);
     }, { once: true });
@@ -471,9 +478,9 @@
           hideAt = 0;
         }
         if ((hideAt || refillUntil) && time >= nextSample && video.buffered) {
-          nextSample = time + 250;
+          nextSample = time + (refillUntil ? 50 : 250);
           const ahead = bufferedAhead();
-          if (refillUntil && (ahead >= 5 || time >= refillUntil || video.currentTime + ahead >= video.duration - 0.05)) {
+          if (refillUntil && (ahead >= refillTarget || time >= refillUntil || video.currentTime + ahead >= video.duration - 0.05)) {
             refillUntil = 0;
             if (video.paused && !video.ended && !video.error && !video.seeking) resume();
           }
@@ -655,7 +662,13 @@
   function ready(canEnter) {
     supported = canEnter;
     enter.disabled = false;
-    if (canEnter && (projection?.value === 'fisheye' || typeof XRMediaBinding === 'function')) {
+    const fisheye = projection?.value === 'fisheye';
+    const immersive = canEnter && (fisheye || typeof XRMediaBinding === 'function');
+    if (embeddedVideo) {
+      const questFullscreen = !fisheye && navigator.userAgent.includes('OculusBrowser/');
+      enter.dispatchEvent(new CustomEvent('vravailability', { detail: immersive || questFullscreen }));
+    }
+    if (immersive) {
       if (!embeddedVideo && !stage.hidden) {
         video.pause();
         video.controls = false;

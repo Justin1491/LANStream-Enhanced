@@ -26,7 +26,7 @@ function player(direct = true, nativeHls = false, fetcher = async () => ({ok:tru
     });
   }
   elements.tryCompatible.hidden = true;
-  if (vr) for (const id of ['enterVr', 'returnFromVr', 'vrShell']) elements[id] = {focus() {}};
+  if (vr) for (const id of ['enterVr', 'returnFromVr', 'vrShell']) elements[id] = Object.assign(new EventTarget(), {focus() {}});
   const qualityModes = ['normal', 'low'].map(value => Object.assign(new EventTarget(), {value, checked:false}));
   const document = Object.assign(new EventTarget(), {
     getElementById: id => elements[id] || null,
@@ -40,12 +40,53 @@ function player(direct = true, nativeHls = false, fetcher = async () => ({ok:tru
   const window = Object.assign(new EventTarget(), {performance, setTimeout:(fn, ms) => setTimeout(fn, ms).unref(), clearTimeout});
   const context = vm.createContext({document, window, fetch:fetcher, AbortController, lanstreamVr:vr});
   vm.runInContext(script.replace('{{ "true" if native else "false" }}', String(direct))
+    .replace('{{ (vr180_available and vr180_suggested)|tojson }}', String(!!vr?.suggested))
     .replace('{{ autoplay|tojson }}', String(autoplay))
     .replace(/{{ url_for\('transcoded_media'.*?}}/, JSON.stringify('/stream'+query))
     .replace(/{{ url_for\('hls_media'.*?}}/, JSON.stringify('/hls'+query))
     .replace('{{ duration }}', '60').replace(/{{.*?}}/g, '"/fixture"'), context);
   return {document, window, qualityModes, ...elements};
 }
+
+test('a failed 2D startup suggests VR once available and keeps the browser error in details', () => {
+  const p = player(false, false, undefined, true, {suggested:true});
+  p.video.play = async () => {};
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  p.video.error = {code:4};
+  p.video.dispatchEvent(new Event('error'));
+  assert.match(p.playerMessage.textContent, /browser error 4/);
+  p.enterVr.dispatchEvent(Object.assign(new Event('vravailability'), {detail:true}));
+  assert.match(p.playerMessage.textContent, /may be a VR180 video.*Enter VR.*original/i);
+  assert.doesNotMatch(p.playerMessage.textContent, /failed|error/i);
+  assert.equal(p.playbackDiagnostics.hidden, false);
+  assert.equal(JSON.parse(p.playbackReport.textContent).browser.error, 4);
+  p.enterVr.dispatchEvent(Object.assign(new Event('vravailability'), {detail:false}));
+  assert.match(p.playerMessage.textContent, /browser error 4/);
+});
+
+test('VR advice does not replace unrelated, network, or midstream errors', () => {
+  for(const [suggested, played, code] of [[false,false,4], [true,false,2], [true,true,3]]) {
+    const p = player(false, false, undefined, true, {suggested});
+    p.video.play = async () => {};
+    p.enterVr.dispatchEvent(Object.assign(new Event('vravailability'), {detail:true}));
+    p.window.dispatchEvent(new Event('DOMContentLoaded'));
+    if(played)p.video.dispatchEvent(new Event('playing'));
+    p.video.error = {code};
+    p.video.dispatchEvent(new Event('error'));
+    assert.match(p.playerMessage.textContent, /Playback failed/);
+  }
+});
+
+test('VR advice for an encoder startup failure retains the server report', async () => {
+  const p = player(false, true, async () => ({ok:false, json:async () => ({
+    state:'failed', phase:'encoder_exit', exit_code:3,
+  })}), true, {suggested:true});
+  p.enterVr.dispatchEvent(Object.assign(new Event('vravailability'), {detail:true}));
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  await new Promise(setImmediate);
+  assert.match(p.playerMessage.textContent, /Enter VR/);
+  assert.equal(JSON.parse(p.playbackReport.textContent).server.exit_code, 3);
+});
 
 test('Enter VR unloads 2D, blocks hidden shortcuts, and returns paused at the VR position', () => {
   let options, plays = 0, loads = 0;

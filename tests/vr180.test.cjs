@@ -170,6 +170,65 @@ test('VR skips the refill for well-buffered playback and resumes a seek during r
   }
 });
 
+test('a VR jump with little buffered at the destination refills before restarting', async () => {
+  const p = player();
+  await p.ready();
+  p.enter.dispatchEvent(new Event('click'));
+  await p.ready();
+  const {video} = p;
+  let end = 35.3;
+  video.buffered = {length:3, start:i => [10, 35, 70][i], end:i => [25, end, 90][i]};
+  p.frame(100);
+  p.select('selectstart', 282);
+  video.seeking = true;
+  video.dispatchEvent(new Event('seeking'));
+  video.dispatchEvent(new Event('waiting'));
+  video.seeking = false;
+  video.dispatchEvent(new Event('seeked'));
+  assert.equal(video.paused, true, 'a completed seek can have less than a second ready');
+  p.frame(400);
+  assert.ok(p.labels.some(text => /Buffering.*0s/.test(text)));
+  end = 37;
+  p.frame(800);
+  assert.equal(video.paused, false);
+  assert.equal(video.currentTime, 35);
+  assert.equal(video.src, '/media/sample.mp4');
+  video.dispatchEvent(new Event('playing'));
+  video.currentTime = 36.9;
+  video.dispatchEvent(new Event('waiting'));
+  assert.equal(video.paused, true, 'an immediate repeat stall uses the longer refill');
+  end = 39;
+  p.frame(1200);
+  assert.equal(video.paused, true);
+  end = 42;
+  p.frame(1600);
+  assert.equal(video.paused, false);
+});
+
+test('VR timeline seeks leave buffered destinations playing and manual pauses paused', async () => {
+  const p = player();
+  await p.ready();
+  p.enter.dispatchEvent(new Event('click'));
+  await p.ready();
+  p.video.buffered = {length:1, start:() => 70, end:() => 90};
+  p.frame(100);
+  function jump(fraction) {
+    const x = 97 + (544 - 97) * fraction;
+    for (const type of ['selectstart', 'select', 'selectend']) p.select(type, x, 31);
+    p.video.dispatchEvent(new Event('seeking'));
+    p.video.dispatchEvent(new Event('seeked'));
+  }
+  jump(0.75);
+  assert.equal(p.video.paused, false);
+  p.video.buffered = {length:1, start:() => 99, end:() => 100};
+  jump(0.995);
+  assert.equal(p.video.paused, false, 'the entire remainder is already loaded');
+  p.select('selectstart', 181);
+  jump(0.4);
+  p.frame(10000);
+  assert.equal(p.video.paused, true);
+});
+
 test('VR refill has a deadline and respects manual controls, focus loss and session exit', async () => {
   for (const action of ['timeout', 'play', 'focus', 'exit']) {
     const p = await bufferingMovie();

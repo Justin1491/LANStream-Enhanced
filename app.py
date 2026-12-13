@@ -1866,8 +1866,11 @@ def player(root_index, relpath):
         and video.get('codec') in {'h264', 'hevc'}
     )
     vr_projection = 'fisheye' if 'fisheye' in source.stem.lower() else 'equirect'
-    vr180_suggested = vr_projection == 'fisheye' or (
-        bool(video.get('height')) and video.get('width') == 2 * video['height']
+    vr180_suggested = (
+        vr_projection == 'fisheye'
+        or (bool(video.get('height')) and video.get('width') == 2 * video['height'])
+        or bool(re.search(r'(?<![a-z0-9])(?:vr[ ._-]*180|180[ ._-]*(?:lr|sbs))(?![a-z0-9])',
+                          source.stem, re.IGNORECASE))
     )
     if request.args.get('vr180') == '1':
         if not vr180_available:

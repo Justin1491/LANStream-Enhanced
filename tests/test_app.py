@@ -135,6 +135,21 @@ class ExplorerRoutes(unittest.TestCase):
                 self.assertEqual(self.client.get('/play/0/Private/Hidden.mp4').status_code, 404)
             self.assertEqual(run.call_count, 3)
 
+    def test_player_suggests_vr_for_supported_formats_with_vr180_hints(self):
+        video = {'codec_type': 'video', 'codec_name': 'hevc', 'width': 3840, 'height': 2160}
+        with patch.object(self.server, 'probe_with_saved_duration', return_value={'streams': [video]}):
+            for name, suggested in [('Trip_VR180.mp4', True), ('Trip.180_LR.mp4', True),
+                                    ('Trip-vr-180-SBS.mp4', True), ('Trip_fisheye.mp4', True),
+                                    ('Trip_SBS.mp4', False), ('Trip_VR1800.mp4', False),
+                                    ('Trip_VR180.mkv', False), ('Trip.mp4', False)]:
+                with self.subTest(name=name):
+                    (self.root / name).touch()
+                    page = self.client.get('/play/0/' + name).get_data(as_text=True)
+                    self.assertIn('const vrSuggested=' + str(suggested).lower() + ';', page)
+                    if suggested:
+                        options_end = page.index('</details>', page.index('class="vr-options"'))
+                        self.assertLess(options_end, page.index('id="enterVr"'))
+
     def test_vr180_uses_original_hevc_and_respects_profile_scope(self):
         info = {'streams': [
             {'index': 0, 'codec_type': 'video', 'codec_name': 'hevc', 'width': 5760, 'height': 2880,
@@ -149,6 +164,7 @@ class ExplorerRoutes(unittest.TestCase):
             self.assertNotRegex(normal, r'<video\b[^>]*\ssrc(?:\s|=|>)')
             self.assertIn('data-frame-rate="60000/1001"', normal)
             self.assertIn('const nativePlayback=false;', normal)
+            self.assertIn('const vrSuggested=true;', normal)
             self.assertIn('value="equirect" selected', normal)
             self.assertIn('class="vr-options-toggle" title="VR projection options" aria-label="VR projection options"', normal)
             self.assertIn('<label id="vrHandChoice" hidden><input id="vrHands" type="checkbox" autocomplete="off" checked> Hand input</label>', normal)
@@ -175,7 +191,8 @@ class ExplorerRoutes(unittest.TestCase):
             page = self.client.get(path).get_data(as_text=True)
             self.assertIn('class="vr-options-toggle" title="VR projection options" aria-label="VR projection options"', page)
             self.assertIn('id="enterVr"', page)
-            self.assertLess(page.index('id="enterVr"'), page.index('</details>'))
+            options_end = page.index('</details>', page.index('class="vr-options"'))
+            self.assertLess(page.index('id="enterVr"'), options_end)
             self.assertIn('value="equirect" selected', page)
             self.assertEqual(self.client.get(path + '?vr180=1').status_code, 200)
 

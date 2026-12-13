@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const script = fs.readFileSync(path.join(__dirname, '../static/vr180.js'), 'utf8');
 const tick = () => new Promise(setImmediate);
 
-function embedded({supported=true, request, frameError=false}={}) {
+function embedded({supported=true, request, frameError=false, userAgent=''}={}) {
   let requests=0, loads=0, plays=0, fullscreen=0;
   const video=Object.assign(new EventTarget(), {
     dataset:{src:'/media/original.mp4', frameRate:'60000/1001'}, readyState:0, currentTime:0,
@@ -19,6 +19,7 @@ function embedded({supported=true, request, frameError=false}={}) {
     webkitEnterFullscreen() {fullscreen++;},
   });
   const elements={vrVideo:video,vrVideoStage:{hidden:true},enterVr:Object.assign(new EventTarget(),{disabled:true}),
+    vrProjection:Object.assign(new EventTarget(),{value:'equirect'}),
     vrHands:{},vrHandChoice:{hidden:true},vrStatus:{textContent:'Native fullscreen hint'}};
   let frame;
   const active=Object.assign(new EventTarget(),{
@@ -34,7 +35,7 @@ function embedded({supported=true, request, frameError=false}={}) {
       fillText(){}, moveTo(){}, lineTo(){}, arc(){}, save(){}, restore(){}, translate(){}, rotate(){},
     }:{}}),
   }),
-    navigator:{xr:{isSessionSupported:async()=>supported,requestSession(){requests++;return request?request(active):Promise.resolve(active);}}},
+    CustomEvent, navigator:{userAgent,xr:{isSessionSupported:async()=>supported,requestSession(){requests++;return request?request(active):Promise.resolve(active);}}},
     XRMediaBinding:class {createEquirectLayer(){return {}; }},XRWebGLBinding:class {},Path2D:class {},
     createVrControllerLayer:()=>({layer:{},update(){return false;},draw(){},close(){},uploadPanel(){}})};
   vm.runInNewContext(script,context);
@@ -42,6 +43,19 @@ function embedded({supported=true, request, frameError=false}={}) {
     get requests(){return requests;},get loads(){return loads;},get plays(){return plays;},get fullscreen(){return fullscreen;},
     frame(){frame(0,{getViewerPose(){throw new Error('frame draw failure');}});}};
 }
+
+test('VR guidance tracks immersive support and the Quest equirectangular fullscreen fallback',async()=>{
+  for(const [supported,userAgent] of [[true,''],[false,''],[false,'OculusBrowser/40.0']]){
+    const p=embedded({supported,userAgent});
+    const available=[];
+    p.enterVr.addEventListener('vravailability',event=>available.push(event.detail));
+    await tick();
+    p.vrProjection.value='fisheye';
+    p.vrProjection.dispatchEvent(new Event('change'));
+    assert.deepEqual(available,[supported||!!userAgent,supported]);
+    assert.equal(p.video.src,undefined);
+  }
+});
 
 test('normal-player entry requests XR synchronously, uses the original at the saved position, and releases its decoder on exit',async()=>{
   const p=embedded();await tick();
