@@ -530,6 +530,25 @@ class ExplorerRoutes(unittest.TestCase):
                             excluded={self.server.root_id(self.root): ('Private',)}, page_size=1, page=2)
         self.assertEqual((page['total'], names(page)), (2, [a]))
 
+    def test_search_details_returns_only_current_saved_durations(self):
+        from library_trash import fingerprint
+
+        self.warm()
+        clip = self.root / 'Café Clip 2.mp4'
+        index = self.server.directory_index
+        self.assertTrue(index.save_duration(self.root, clip.name, fingerprint(clip), 75.5))
+        self.assertNotIn('duration', self.client.get('/api/search?q=clip').get_json()['items'][0])
+
+        def durations():
+            items = self.client.get('/api/search?q=clip&details=1').get_json()['items']
+            return [item['duration'] for item in items]
+
+        self.assertEqual(durations(), [75.5, None])
+        clip.write_bytes(b'changed')
+        index.listing(self.root, refresh=True)
+        self.assertTrue(index.wait_for_idle())
+        self.assertEqual(durations(), [None, None])
+
     def test_browse_checks_write_permission_once_per_page(self):
         for n in range(100):
             (self.root / f'clip-{n}.mp4').touch()

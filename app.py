@@ -1407,6 +1407,7 @@ def search_api():
     result = directory_index.search(roots, query=request.args.get('q', '')[:500], field=field, tag=tag,
         sort=sort if sort in {'tag', *METADATA_SORTS} else 'name',
         descending=request.args.get('direction') == 'desc',
+        include_duration=request.args.get('details') == '1',
         excluded=excluded, scope_root=scope_root, scope_relative=scope_relative,
         recursive=recursive, **explorer_page_args())
     result['crawls'] = directory_index.crawl_status(active_profile()['id'], roots) if active_profile() else []

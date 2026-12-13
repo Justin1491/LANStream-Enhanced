@@ -135,6 +135,10 @@ function watchDirectStall(){
  }
  watch.timer=window.setTimeout(check,directStallDelay);
 }
+function nextGeneration(){
+ hlsPreparation?.abort();
+ return ++hlsSerial;
+}
 function playVideo(){
  const generation=hlsSerial;
  if(usingDirect()){directPlayWanted=true;watchDirectStall();}
@@ -148,7 +152,7 @@ function useCompatiblePlayback(){
  const at=directSeekAt??(video.currentTime||logicalOffset);
  compatiblePlayback=true;clearStall();
  if(directPlayWanted){transcode(at);return;}
- ++hlsSerial;directSeekAt=null;logicalOffset=at;started=false;
+ nextGeneration();directSeekAt=null;logicalOffset=at;started=false;
  msg("Tap Play to start compatible playback.");
 }
 function subtitles(start){
@@ -197,7 +201,7 @@ function transcode(at){
  clearStall();directPlayWanted=false;
  hlsResumeAt=null;directSeekAt=null;needsPlayGesture=false;
  logicalOffset=Math.max(0,Math.min(totalDuration,at));subtitles(logicalOffset);msg("Starting transcoded stream…");
- const generation=++hlsSerial,base=nativeHls?hlsBase:transcodeBase,stream=nativeHls?"stream="+hlsToken+"-"+generation+"&":"";
+ const generation=nextGeneration(),base=nativeHls?hlsBase:transcodeBase,stream=nativeHls?"stream="+hlsToken+"-"+generation+"&":"";
  const url=base+(base.includes('?')?'&':'?')+stream+"start="+encodeURIComponent(logicalOffset)+"&audio="+encodeURIComponent(audio())+(lowBandwidth?"&low=1":"");
  if(nativeHls){
   prepareHls(url,generation);return;
@@ -208,7 +212,7 @@ function transcode(at){
 function start(at=0){
  hlsResumeAt=shortPlaylistUrl=null;
  if(usingDirect()){
-  const generation=++hlsSerial;preparing=false;directSeekAt=logicalOffset=at;directPlayWanted=true;
+  const generation=nextGeneration();preparing=false;directSeekAt=logicalOffset=at;directPlayWanted=true;
   if(!started){subtitles(0);video.src=nativeUrl;video.load();}
   watchDirectStall();
   const playAt=()=>{
@@ -324,7 +328,7 @@ if(enterVr){
  enterVr.onclick=()=>globalThis.lanstreamVr.start({
   time:logicalTime(),volume:video.volume,
   beforeStart(){
-   ++hlsSerial;clearStall();directPlayWanted=false;hlsPreparation?.abort();preparing=false;started=false;hlsResumeAt=directSeekAt=null;
+   nextGeneration();clearStall();directPlayWanted=false;preparing=false;started=false;hlsResumeAt=directSeekAt=null;
    video.pause();video.removeAttribute('src');video.load();clearControlsTimer();
    playerShell.hidden=true;vrShell.hidden=false;
   },

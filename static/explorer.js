@@ -52,7 +52,7 @@
     document.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-pressed', button.dataset.view === mode));
     document.querySelector('.details-heading').classList.toggle('visible', mode === 'details');
     document.getElementById('densityControl').hidden = mode !== 'grid'; save('lanstream-view', mode);
-    if (reloadDetails && explorer.dataset.mode === 'browse') load(false);
+    if (reloadDetails && explorer.dataset.mode !== 'favorites') load(false);
   }
   document.querySelectorAll('[data-view]').forEach(button => button.onclick = () => view(button.dataset.view));
   density.value = preference('lanstream-density', '180');

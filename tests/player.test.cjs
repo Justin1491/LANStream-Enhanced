@@ -616,6 +616,28 @@ for (const stalled of ['request', 'response body']) {
   });
 }
 
+test('seeking and returning to direct playback abort superseded HLS requests', async () => {
+  const signals = [];
+  const p = player(true, true, (url, {signal}) => new Promise((resolve, reject) => {
+    signals.push(signal);
+    signal.addEventListener('abort', () => reject(new Error('Aborted')), {once:true});
+  }));
+  p.video.play = () => Promise.resolve();
+  p.window.dispatchEvent(new Event('DOMContentLoaded'));
+  const [normal, low] = p.qualityModes;
+  low.checked = true;
+  low.dispatchEvent(new Event('change'));
+  p.forward30.onclick();
+  assert.deepEqual(signals.map(signal => signal.aborted), [true, false]);
+  normal.checked = true;
+  normal.dispatchEvent(new Event('change'));
+  await new Promise(setImmediate);
+  assert.equal(signals[1].aborted, true);
+  assert.equal(p.video.src, '/fixture');
+  assert.equal(p.video.currentTime, 30);
+  assert.doesNotMatch(p.playerMessage.textContent, /90 seconds/);
+});
+
 test('an expired old HLS preparation cannot interrupt a newer preparation', async () => {
   let release;
   const p = player(false, true, (url, {signal} = {}) => url.includes('-1&')

@@ -143,6 +143,8 @@ On phones, **More tools** holds sort direction, folder refresh, thumbnail
 preparation and the Library Cleanup shortcut. Filtering, type, sort and view
 selection stay visible. Desktop Details uses consistent columns, including a
 reserved Favorite column, so metadata lines up across videos, folders and documents.
+Details in Browse, Search and Favorites shows saved video durations. A dash
+means the index has no duration for the current file.
 Search shows the active library and relative folder below **Search scope**;
 **Current subtree** includes subfolders and **Current folder** does not.
 

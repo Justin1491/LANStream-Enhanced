@@ -15,6 +15,15 @@ test('Details shows saved durations without wrapping hours or inventing missing 
   assert.deepEqual(durations, ['25:01:01', '—']);
 });
 
+test('switching Search to Details requests durations for the same page', async () => {
+  const e = explorer(undefined, {}, {mode:'search', search:'?q=clip&page=2'});
+  await flush();
+  e.detailsButton.onclick();
+  await flush();
+  const params = new URL(e.requests.at(-1), 'http://fixture').searchParams;
+  assert.deepEqual(['q', 'page', 'details'].map(key => params.get(key)), ['clip', '2', '1']);
+});
+
 test('Search sends the selected tag and tag sort with the filename query', async () => {
   const e = explorer(undefined, {}, {mode:'search', search:'?q=clip&sort=tag&tag=Road+Trip', tags:true});
   await flush();
@@ -114,6 +123,8 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
     const target = new URL(url, 'http://fixture');
     Object.assign(location, {pathname:target.pathname, search:target.search});
   };
+  const detailsButton = new Element('button');
+  detailsButton.dataset.view = 'details';
   const window = new EventTarget();
   if (options.openEditor) window.LANStreamRename = options.openEditor;
   const media = new EventTarget(); media.matches = !!options.mobile;
@@ -123,7 +134,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
     document: {
       getElementById: id => elements[id] || null,
       querySelector: selector => selector.startsWith('meta') ? {content:'csrf'} : new Element('div'),
-      querySelectorAll: () => [],
+      querySelectorAll: selector => selector === '[data-view]' ? [detailsButton] : [],
       createElement: tag => { const node = new Element(tag); if (tag === 'img') images.push(node); return node; },
       createDocumentFragment: () => new Element('fragment'),
     },
@@ -164,7 +175,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
           size:10, thumb_url:`/thumbnail/${page}/${i}`, ready_url:`/ready/${page}/${i}`})), ...resultOverrides})};
     },
   });
-  return {elements, images, checks, observers, requests, timers, window, media,
+  return {elements, images, checks, observers, requests, timers, window, media, detailsButton,
     async advance(milliseconds) {
       const end = now + milliseconds;
       while (true) {

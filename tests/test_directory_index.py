@@ -271,6 +271,15 @@ class DirectoryIndexTests(unittest.TestCase):
             self.index.listing(self.root)
             self.assertTrue(self.index.wait_for_idle())
 
+    def test_first_name_page_does_not_sort_the_whole_folder(self):
+        from directory_index import _natural
+
+        self.stream_listing(1000)
+        with patch('directory_index._natural', wraps=_natural) as keys:
+            result = self.index.listing(self.root, page_size=10)
+        self.assertEqual([x['name'] for x in result['items']], [f'video{n}.mp4' for n in range(10)])
+        self.assertLess(keys.call_count, 1000)
+
     def test_streams_25969_entries_and_filters_before_paging(self):
         self.stream_listing(25969)
         result = self.index.listing(self.root, page=260)

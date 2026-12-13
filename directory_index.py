@@ -18,6 +18,7 @@ import uuid
 from plugin_catalog import PluginCatalog, observation as catalog_observation
 from collections import deque
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 
@@ -72,8 +73,14 @@ def _relative(value):
     return '' if normalized == '.' else normalized
 
 
+@lru_cache(maxsize=2048)
 def _natural(value):
     return tuple((1, int(part)) if part.isascii() and part.isdigit() else (0, part) for part in re.split(r'(\d+)', value.casefold()))
+
+
+def _compare_names(a, b):
+    left, right = _natural(a), _natural(b)
+    return (left > right) - (left < right)
 
 
 class DirectoryIndex:
@@ -176,7 +183,7 @@ class DirectoryIndex:
         db.create_function('casefold', 1, lambda value: value.casefold(), deterministic=True)
         db.create_function('reserved_path', 1, is_reserved_path, deterministic=True)
         db.create_function('path_key', 2, _path_key, deterministic=True)
-        db.create_collation('NATURAL_NAME', lambda a, b: (_natural(a) > _natural(b)) - (_natural(a) < _natural(b)))
+        db.create_collation('NATURAL_NAME', _compare_names)
 
     def _register_roots(self, roots):
         roots = tuple(Path(root) for root in roots)
@@ -556,8 +563,10 @@ class DirectoryIndex:
         elif sort in METADATA_SORTS:
             field = f'(SELECT {METADATA_SORTS[sort]} FROM video_details v WHERE {self._indexed_video_match}) COLLATE NATURAL_NAME'
         direction = 'DESC' if descending else 'ASC'
+        # Names are always present. NULLS LAST would prevent using entries_name_order for ascending names.
+        nulls = '' if sort == 'name' else ' NULLS LAST'
         rows = db.execute('SELECT e.* ' + (self._metadata_columns() if include_duration else '') + sql +
-                          f" ORDER BY (e.kind='folder') DESC,{field} {direction} NULLS LAST,e.name COLLATE BINARY,e.rel,e.root LIMIT ? OFFSET ?",
+                          f" ORDER BY (e.kind='folder') DESC,{field} {direction}{nulls},e.name COLLATE BINARY,e.rel,e.root LIMIT ? OFFSET ?",
                           [*params, page_size, (page - 1) * page_size]).fetchall()
         items = [{key: row[key] for key in ('name', 'rel', 'kind', 'size', 'mtime')} | {'root_id': row['root'], 'parent': row['rel'].rpartition('/')[0]} for row in rows]
         if include_duration:
@@ -774,7 +783,8 @@ class DirectoryIndex:
             after = rows[-1]['rel']
 
     def search(self, roots, *, query, excluded=None, scope_root=None, scope_relative='', recursive=True,
-               page=1, page_size=100, file_type='all', tag='', sort='name', descending=False, field='filename'):
+               page=1, page_size=100, file_type='all', tag='', sort='name', descending=False, field='filename',
+               include_duration=False):
         roots = self._register_roots(roots)
         scope_relative = _relative(scope_relative)
         scope_relative = '' if scope_relative == '.' else scope_relative
@@ -797,7 +807,10 @@ class DirectoryIndex:
                 folders = db.execute('SELECT count(*),max(updated) FROM folders f WHERE ' + ' AND '.join(folder_clauses), [rid, *extra_values]).fetchone()
                 count = db.execute('SELECT count(*) FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE ' + ' AND '.join(part) + ' AND ' + self._visible_sql(), values).fetchone()[0]
                 coverage.append(dict(root_id=rid, folders=folders[0], items=count, updated_at=folders[1], refreshing=rid in refreshing_roots))
-            sql = 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version WHERE (' + (' OR '.join(clauses) or '0') + ')'
+            sql = 'FROM entries e JOIN folders f ON e.root=f.root AND e.directory=f.directory AND e.version=f.version'
+            if include_duration:
+                sql += self._metadata_join()
+            sql += ' WHERE (' + (' OR '.join(clauses) or '0') + ')'
             if query:
                 folded = query.casefold()
                 text_fields = []
@@ -830,7 +843,7 @@ class DirectoryIndex:
                         params.extend(needles)
                 sql += ' AND (' + (' OR '.join(text_fields) or '0') + ')'
             result = self._page(sql, params, page, page_size, sort=sort, descending=descending,
-                                file_type=file_type, tag=tag, db=db)
+                                file_type=file_type, tag=tag, db=db, include_duration=include_duration)
             result.update(coverage=coverage, state='ready', refreshing=any(x['refreshing'] for x in coverage), version=None, updated_at=max((x['updated_at'] or 0 for x in coverage), default=0), error=None)
             return result
 
