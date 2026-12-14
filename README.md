@@ -151,6 +151,8 @@ For a complete portable app, extract it into a separate writable folder, edit it
 
 The Windows app starts in the system tray beside the clock (possibly under hidden icons). Click its icon to show URLs, transcoder, build identity and live output in the status window. Minimize or close hides the window while the server keeps running; right-click the icon and choose **Exit LANStream** to stop. Startup errors open the status window automatically. Direct Python console launches and Docker behavior are unchanged.
 
+If a boot task starts Enhanced before anyone signs in, run **LANStream Enhanced Tray.exe** once and choose **Yes** to monitor port 8061 at each sign-in. Click the icon to open LANStream. Exiting the monitor leaves the boot task running. See [Windows instructions](README-WINDOWS.txt) for removal. To build just the monitor on Windows, run `scripts\Build-Tray.cmd` and look in `artifacts`.
+
 Keep an existing original LANStream installation separate. The Enhanced installer protects `C:\LANStream` and port 8060. Neither installer creates a service, scheduled task, or firewall rule; allow Private-network access if Windows prompts.
 
 ## Configuration and access

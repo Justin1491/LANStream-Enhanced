@@ -77,6 +77,10 @@ if "%SEVENZIP_MODE%"=="7zz" (
   copy /Y "tools\7z.dll" "dist\LANStream\7z.dll" >nul
 )
 
+call scripts\Build-Tray.cmd
+if errorlevel 1 exit /b 1
+copy /Y "artifacts\LANStream Enhanced Tray.exe" "dist\LANStream\" >nul
+if errorlevel 1 exit /b 1
 copy /Y "README-WINDOWS.txt" "dist\LANStream\README-WINDOWS.txt" >nul
 copy /Y "README.md" "dist\LANStream\README.md" >nul
 copy /Y "manual.md" "dist\LANStream\manual.md" >nul

@@ -73,6 +73,16 @@ the window automatically. If the tray is unavailable, the window remains
 accessible and closing it stops LANStream.
 
 This does not configure LANStream to start automatically with Windows.
+
+If a scheduled task already starts Enhanced before sign-in on port 8061,
+run LANStream Enhanced Tray.exe once as your Windows user and choose Yes.
+It copies itself to your Startup folder and starts immediately. After each
+sign-in, look beside the clock or under hidden icons. Hover for status,
+click to open LANStream, or right-click and choose Exit monitor. A warning
+icon means the local web app did not respond as expected. It checks again
+every 10 seconds. This does not test media shares or start or stop the server.
+To uninstall, exit the monitor, press Win+R, enter shell:startup and remove
+LANStream Enhanced Tray.exe. Skip this monitor for normal desktop launches.
 For a Python console launch, run python launcher.py as before.
 
 Windows may ask whether LANStream may communicate through Windows Firewall.
