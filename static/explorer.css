@@ -24,3 +24,7 @@
 .explorer-item .item-actions{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .item-folder-link{flex-basis:100%;text-align:right}
 @media(min-width:701px){.details .explorer-item{grid-template-columns:minmax(0,1fr) 92px}.details .item-actions{width:92px}.details-heading.visible{grid-template-columns:minmax(0,1fr) 85px 85px 145px 55px 92px}}
+.pagination{flex-wrap:wrap}
+.page-jump:not([hidden]){display:flex;align-items:center;gap:8px}
+.page-jump input{width:6.5em;font-size:1rem}
+.page-jump input,.page-jump button{min-height:42px}

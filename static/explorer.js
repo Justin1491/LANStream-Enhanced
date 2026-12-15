@@ -23,7 +23,35 @@
     thumbnailWork = {controller: new AbortController(), queue: [], active: 0, started: new WeakSet()};
     thumbnailImages = new Map([...thumbnailImages].filter(([, image]) => image.complete && image.naturalWidth));
   }
+  const jumps = document.querySelectorAll('.page-jump');
+  // Browser history tracks individual visits. Up and Back to folder create new visits.
+  history.scrollRestoration = 'manual';
+  const folderKey = document.querySelector('meta[name="lanstream-thumbnail-scope"]').content + location.pathname;
+  function folderPositions() {
+    try { return JSON.parse(sessionStorage.getItem('lanstream-folders')) || {}; }
+    catch (_) { return {}; }
+  }
+  if (location.hash === '#resume-folder' && !location.search) {
+    const saved = folderPositions()[folderKey];
+    history.replaceState({scrollY: saved?.y || 0}, '', location.pathname + (saved?.search || ''));
+  }
+  let pendingScroll;
+  function rememberScroll() {
+    if (pendingScroll == null && !stopped) history.replaceState({scrollY: window.scrollY}, '');
+  }
+  window.addEventListener('scrollend', rememberScroll);
+  window.addEventListener('pagehide', () => {
+    if (explorer.dataset.mode !== 'browse') return;
+    const folders = folderPositions();
+    delete folders[folderKey];
+    folders[folderKey] = {search: location.search, y: pendingScroll ?? window.scrollY};
+    const recent = Object.fromEntries(Object.entries(folders).slice(-50));
+    try { sessionStorage.setItem('lanstream-folders', JSON.stringify(recent)); }
+    catch (_) { /* Storage may be disabled. */ }
+  });
   function restore() {
+    clearTimeout(debounce);
+    pendingScroll = history.state?.scrollY ?? 0;
     const params = new URLSearchParams(location.search);
     state = {page: Number(params.get('page')) || 1, q: params.get('q') || '', sort: params.get('sort') || 'name', direction: params.get('direction') || 'asc', scope: params.get('scope') || 'all', root: params.get('root') || explorer.dataset.root || '0', relative: params.get('relative') || explorer.dataset.relative, file_type: params.get('file_type') || 'all'};
     if (tagFilter) {
@@ -109,11 +137,11 @@
     } catch (_) { tagCatalogError = true; }
     showTagFilter();
   }
-  function render(result) {
-    if (state.page !== result.page) {
+  function render(result, background) {
+    if (result.state !== 'loading' && state.page !== result.page) {
       resetThumbnails();
       state.page = result.page;
-      history.replaceState(null, '', location.pathname + '?' + new URLSearchParams(state));
+      history.replaceState(history.state, '', location.pathname + '?' + new URLSearchParams(state));
     }
     if (observer) observer.disconnect();
     const work = thumbnailWork, signal = work.controller.signal, thumbnails = work.queue;
@@ -176,7 +204,7 @@
     }), {rootMargin: '160px 0px'});
     const fragment = document.createDocumentFragment(), nextImages = new Map();
     for (const item of result.items) {
-      const row = element('article', 'explorer-item'), link = element('a', 'item-main'); link.href = item.url;
+      const row = element('article', 'explorer-item'), link = element('a', 'item-main'); link.href = item.url; link.onclick = rememberScroll;
       const preview = element('span', 'item-preview', item.kind.toUpperCase());
       if (item.kind === 'folder') { preview.textContent = ''; preview.append(element('span', 'folder-icon')); }
       if (item.thumb_url) {
@@ -263,6 +291,13 @@
       document.getElementById('searchContextDetails').textContent = context ? context.recursive ? 'Subfolders included' : 'Subfolders excluded' : '';
     }
     if (result.updated_at && !scanning) status.textContent += ' · Updated ' + new Date(result.updated_at * 1000).toLocaleString();
+    jumps.forEach(form => {
+      form.hidden = result.pages <= 1;
+      const input = form.querySelector('input');
+      input.max = result.pages;
+      form.querySelector('span').textContent = 'of ' + result.pages;
+      if (!background || input !== document.activeElement) input.value = state.page;
+    });
     previous.disabled = state.page <= 1; next.disabled = state.page >= result.pages;
     document.getElementById('pageLabel').textContent = 'Page ' + state.page + ' of ' + Math.max(1, result.pages);
     document.getElementById('coverage').textContent = result.coverage ? result.coverage.map(root => root.folders + ' cached folders / ' + root.items.toLocaleString() + ' items').join(' · ') + ' · Partial coverage until recursive indexing completes; offline results may be stale.' : '';
@@ -271,7 +306,12 @@
   async function load(historyUpdate = true, background = false) {
     clearTimeout(polling); if (controller) controller.abort(); controller = new AbortController(); const current = ++sequence;
     if (!background) resetThumbnails();
-    const params = new URLSearchParams(state); if (historyUpdate) history.pushState(null, '', location.pathname + '?' + params);
+    const params = new URLSearchParams(state);
+    if (historyUpdate) {
+      rememberScroll();
+      pendingScroll = null;
+      history.pushState(null, '', location.pathname + '?' + params);
+    }
     if (viewMode === 'details') params.set('details', '1');
     status.textContent = 'Loading cached results…';
     const searchLocation = document.getElementById('searchContextLocation');
@@ -283,7 +323,11 @@
         if (result.thumbnail_scope !== undefined && window.LANStreamThumbnailCache?.sync(result.thumbnail_scope)) {
           resetThumbnails(); thumbnailImages.clear();
         }
-        render(result);
+        render(result, background);
+        if (pendingScroll != null && result.state !== 'loading') {
+          window.scrollTo(0, pendingScroll);
+          pendingScroll = null;
+        }
       }
     } catch (error) { if (error.name !== 'AbortError' && current === sequence) status.textContent = error.message; }
   }
@@ -300,7 +344,21 @@
   if (clearFavoriteFilter) clearFavoriteFilter.onclick = () => { state.file_type = fileType.value = 'all'; changed(); };
   if (scope) scope.onchange = () => { state.scope = scope.value; changed(); };
   if (direction) direction.onclick = () => { state.direction = state.direction === 'asc' ? 'desc' : 'asc'; direction.textContent = state.direction === 'desc' ? 'Descending' : 'Ascending'; changed(); };
-  previous.onclick = () => { state.page--; load(); window.scrollTo(0, 0); }; next.onclick = () => { state.page++; load(); window.scrollTo(0, 0); };
+  function goToPage(page) {
+    if (page !== state.page) {
+      state.page = page;
+      load();
+    }
+    window.scrollTo(0, 0);
+  }
+  previous.onclick = () => goToPage(state.page - 1);
+  next.onclick = () => goToPage(state.page + 1);
+  jumps.forEach(form => {
+    form.onsubmit = event => {
+      event.preventDefault();
+      goToPage(form.querySelector('input').valueAsNumber);
+    };
+  });
   const refresh = document.getElementById('refreshFolder');
   if (refresh) refresh.onclick = async () => { refresh.disabled = true;
     try { await write(explorer.dataset.api.replace('/api/browse/', '/api/refresh/'), {}); await load(false); }

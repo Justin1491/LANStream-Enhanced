@@ -115,6 +115,11 @@ the last choice and Grid density. List previews are 64 by 40 pixels. Filenames
 wrap and retain their original spelling. Folders sort before files. Name order
 is natural (Clip 2 before Clip 10); date, size and type sorting apply across the
 whole cached directory. Folder filtering also searches the whole directory.
+On multi-page listings, enter a page number above or below the items and press
+**Go** or Enter. Browser Back restores the previous page and scroll position.
+**Up one level** and **Back to folder** recall the parent folder's page, filters,
+sort order and scroll position in the same tab.
+
 Use **File type** in Browse, Search or Favorites to choose **All**, **Videos**,
 **Pictures** or **Documents**. Documents include PDFs, CBZ/CBR comics, and
 text/Markdown files. Folders remain visible for navigation. The filter combines

@@ -119,7 +119,11 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
     for (const id of ['startIndex', 'pauseIndex', 'indexStatus']) elements[id] = new Element('div');
   }
   const location = {pathname:'/browse/0/', search:options.search || ''};
-  const navigate = (_data, _title, url) => {
+  location.hash = options.hash || '';
+  const history = {pushState:navigate, replaceState:navigate};
+  function navigate(data, _title, url) {
+    history.state = data;
+    if (!url) return;
     const target = new URL(url, 'http://fixture');
     Object.assign(location, {pathname:target.pathname, search:target.search});
   };
@@ -128,17 +132,20 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
   const window = new EventTarget();
   if (options.openEditor) window.LANStreamRename = options.openEditor;
   const media = new EventTarget(); media.matches = !!options.mobile;
-  window.scrollTo = () => {};
+  const input = new Element('input');
+  const total = new Element('span');
+  const jump = {querySelector: selector => selector === 'input' ? input : total};
+  window.scrollTo = (_, y) => { window.scrollY = y; };
   if (options.thumbnailCache) window.LANStreamThumbnailCache = options.thumbnailCache;
   vm.runInNewContext(script, {
     document: {
       getElementById: id => elements[id] || null,
       querySelector: selector => selector.startsWith('meta') ? {content:'csrf'} : new Element('div'),
-      querySelectorAll: selector => selector === '[data-view]' ? [detailsButton] : [],
+      querySelectorAll: selector => selector === '[data-view]' ? [detailsButton] : selector === '.page-jump' ? [jump] : [],
       createElement: tag => { const node = new Element(tag); if (tag === 'img') images.push(node); return node; },
       createDocumentFragment: () => new Element('fragment'),
     },
-    window, location, history:{pushState:navigate, replaceState:navigate},
+    window, location, history, sessionStorage:options.storage,
     localStorage:{getItem:() => null, setItem() {}}, matchMedia:() => media,
     URLSearchParams, AbortController, Date: class extends Date { static now() { return now; } },
     setTimeout: (callback, delay) => {
@@ -175,7 +182,7 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
           size:10, thumb_url:`/thumbnail/${page}/${i}`, ready_url:`/ready/${page}/${i}`})), ...resultOverrides})};
     },
   });
-  return {elements, images, checks, observers, requests, timers, window, media, detailsButton,
+  return {input, jump, history, location, elements, images, checks, observers, requests, timers, window, media, detailsButton,
     async advance(milliseconds) {
       const end = now + milliseconds;
       while (true) {
@@ -188,6 +195,50 @@ function explorer(automaticIndexing, resultOverrides = {}, options = {}) {
     intersect() { const observer = observers.at(-1); observer.callback(observer.targets.map(target => ({target, isIntersecting:true}))); },
   };
 }
+
+test('jumping saves the outgoing position for browser Back and keeps filters', async () => {
+  const e = explorer(undefined, {pages:12}, {search:'?q=clip&page=3'});
+  await flush();
+  assert.equal(e.input.max, 12);
+  assert.equal(e.jump.querySelector('span').textContent, 'of 12');
+  const previous = e.location.search;
+  let saved;
+  const push = e.history.pushState;
+  e.history.pushState = (...args) => { saved = e.history.state; push(...args); };
+  e.window.scrollY = 930;
+  e.input.valueAsNumber = 10;
+  e.jump.onsubmit(new Event('submit'));
+  await flush();
+  assert.match(e.requests.at(-1), /page=10&q=clip/);
+  assert.equal(e.window.scrollY, 0);
+  e.location.search = previous;
+  e.history.state = saved;
+  e.window.dispatchEvent(new Event('popstate'));
+  await flush();
+  assert.equal(e.window.scrollY, 930);
+  assert.equal(e.input.value, 3);
+});
+
+test('Up restores the saved folder after scanning without changing fresh visits', async () => {
+  let value;
+  const storage = {getItem:() => value, setItem:(_, data) => { value = data; }};
+  const parent = explorer(undefined, {}, {storage, search:'?page=3&sort=size'});
+  await flush();
+  parent.window.scrollY = 750;
+  parent.window.dispatchEvent(new Event('pagehide'));
+  const result = {state:'loading', page:1, pages:0, items:[]};
+  const up = explorer(undefined, result, {storage, hash:'#resume-folder'});
+  await flush();
+  assert.equal(up.jump.hidden, true);
+  Object.assign(result, {state:'ready', page:3, pages:4});
+  await up.advance(1500);
+  assert.match(up.requests.at(-1), /page=3.*sort=size/);
+  assert.equal(up.window.scrollY, 750);
+  const fresh = explorer(undefined, {}, {storage});
+  await flush();
+  assert.equal(fresh.input.value, 1);
+  assert.equal(fresh.window.scrollY, 0);
+});
 
 test('More tools starts collapsed on phones and remains reachable after a breakpoint change', async () => {
   const e = explorer(undefined, {}, {tools:true, mobile:true});

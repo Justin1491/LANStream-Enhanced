@@ -4,7 +4,7 @@
 {% block content %}
 <div class="viewer-page">
 <div class="viewer-toolbar">
-<a class="back-link" href="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}">← Back to folder</a>
+<a class="back-link" href="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}#resume-folder">← Back to folder</a>
 <div class="viewer-title">{{ filename }}</div>
 <button id="fullscreenButton" type="button">Fullscreen</button>
 </div>

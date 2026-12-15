@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ file_details.metadata.title or filename }} · LANStream{% endblock %}
 {% block content %}
-<a class="back-link" href="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}">← Back to folder</a>
+<a class="back-link" href="{{ url_for('browse', root_index=root_index, relpath=parent_rel) }}#resume-folder">← Back to folder</a>
 <div class="detail">
 <div class="poster-wrap"><div class="poster-placeholder">Generating preview…</div>
 <img id="poster" class="{% if not poster_ready %}pending{% endif %}"
