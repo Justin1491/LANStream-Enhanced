@@ -121,8 +121,9 @@ text/Markdown files. Folders remain visible for navigation. The filter combines
 with filename filtering and applies before pagination; changing it returns to
 page 1. The URL preserves the selection for reloads and Browser Back/Forward.
 The image viewer uses the folder index for previous and next images in natural
-filename order. It loads adjacent images in the background once the current
-image is visible. Arrows and swipes change images in place, including in
+filename order. Once the current image is visible, the viewer loads and decodes
+the adjacent images in memory. It can display a ready image while the server
+updates the navigation links. Arrows and swipes change images in place, including in
 fullscreen. Browser Back returns to the page you opened the viewer from.
 Refresh the folder after changing files outside LANStream to update navigation.
 

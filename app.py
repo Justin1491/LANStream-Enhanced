@@ -532,10 +532,7 @@ def natural_sort_key(value: str) -> list[Any]:
             for part in re.split(r"(\d+)", value)]
 
 
-def image_siblings(root: Path, source: Path) -> tuple[str | None, str | None]:
-    profile = active_profile()
-    if not profile:
-        abort(404)
+def image_siblings(root: Path, source: Path, profile) -> tuple[str | None, str | None]:
     try:
         canonical = root.resolve()
         relative = source.relative_to(canonical).as_posix()
@@ -1609,14 +1606,20 @@ def prepare_thumbnails_api(root_index):
     return jsonify(preparation=image_scheduler.preparation_status(key))
 
 
+def image_source(root_index, relpath):
+    # Share one profile snapshot. safe_path still checks the resolved file on every request.
+    profile, root, relative, _ = explorer_context(root_index, relpath)
+    source = safe_path(root, relative, profile)
+    if media_kind(source) != "image":
+        abort(404)
+    return profile, root, source
+
+
 @app.route("/image/<int:root_index>/<path:relpath>")
 def image_viewer(root_index, relpath):
     image_scheduler.new_generation()
-    root = get_root(root_index)
-    source = safe_path(root, relpath)
-    if media_kind(source) != "image":
-        abort(404)
-    previous_rel, next_rel = image_siblings(root, source)
+    profile, root, source = image_source(root_index, relpath)
+    previous_rel, next_rel = image_siblings(root, source, profile)
     return render_template(
         "image_viewer.html",
         root_index=root_index,
@@ -1630,11 +1633,8 @@ def image_viewer(root_index, relpath):
 
 @app.route("/api/image-navigation/<int:root_index>/<path:relpath>")
 def image_navigation(root_index, relpath):
-    root = get_root(root_index)
-    source = safe_path(root, relpath)
-    if media_kind(source) != "image":
-        abort(404)
-    previous_rel, next_rel = image_siblings(root, source)
+    profile, root, source = image_source(root_index, relpath)
+    previous_rel, next_rel = image_siblings(root, source, profile)
     return jsonify({
         "relpath": relpath,
         "filename": source.name,
@@ -1675,10 +1675,7 @@ def image_navigation(root_index, relpath):
 
 @app.route("/image-file/<int:root_index>/<path:relpath>")
 def image_file(root_index, relpath):
-    root = get_root(root_index)
-    source = safe_path(root, relpath)
-    if media_kind(source) != "image":
-        abort(404)
+    _, root, source = image_source(root_index, relpath)
 
     # Most configured image formats can be sent directly to modern browsers.
     # TIFF is converted lazily because browser support is inconsistent.

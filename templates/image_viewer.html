@@ -11,7 +11,7 @@
 <div class="image-viewer-stage" id="viewerStage">
 <button id="fullscreenExit" class="viewer-fullscreen-exit" type="button">Exit Fullscreen</button>
 {% if previous_rel %}<a class="viewer-nav viewer-prev" href="{{ url_for('image_viewer', root_index=root_index, relpath=previous_rel) }}" data-rel="{{ previous_rel }}" aria-label="Previous image">‹</a>{% endif %}
-<img id="viewerImage" src="{{ url_for('image_file', root_index=root_index, relpath=relpath) }}" alt="{{ filename }}">
+<img id="viewerImage" fetchpriority="high" data-rel="{{ relpath }}" src="{{ url_for('image_file', root_index=root_index, relpath=relpath) }}" alt="{{ filename }}">
 <p id="viewerStatus" class="viewer-status" role="status">Loading image…</p>
 {% if next_rel %}<a class="viewer-nav viewer-next" href="{{ url_for('image_viewer', root_index=root_index, relpath=next_rel) }}" data-rel="{{ next_rel }}" aria-label="Next image">›</a>{% endif %}
 </div>
@@ -22,24 +22,51 @@
 const stage=document.getElementById("viewerStage"),
  button=document.getElementById("fullscreenButton"),
  exitButton=document.getElementById("fullscreenExit"),
- image=document.getElementById("viewerImage"),
  title=document.getElementById("viewerTitle"),
  status=document.getElementById("viewerStatus");
 const fileBase={{ url_for('image_file',root_index=root_index,relpath='__REL__')|tojson }};
-let preloads=[];
-function preloadNeighbors(){
- preloads=[navLink(-1),navLink(1)].filter(Boolean).map(link=>{
-  const preview=new Image();
-  preview.fetchPriority="low";
-  preview.src=mediaUrl(fileBase,link.dataset.rel);
-  return preview;
- });
-}
-image.onload=()=>{status.hidden=true;image.style.visibility="visible";preloadNeighbors();};
-image.onerror=()=>{status.textContent="Unable to display this image. It may be damaged or unsupported.";status.hidden=false;image.style.visibility="hidden";};
-if(image.complete){if(image.naturalWidth)image.onload();else image.onerror();}
 const navigationBase={{ url_for('image_navigation',root_index=root_index,relpath='__REL__')|tojson }};
-let navigating=false,wheelLock=false;
+let image=document.getElementById("viewerImage");
+let neighbors=new Map(),navigating=false,queued=0,wheelLock=false;
+
+function preloadNeighbors(){
+ const adjacent=new Map();
+ for(const link of [navLink(-1),navLink(1)]){
+  if(!link)continue;
+  const rel=link.dataset.rel;
+  let preview=neighbors.get(rel);
+  if(!preview){
+   preview=new Image();
+   preview.fetchPriority="low";
+   preview.dataset.rel=rel;
+   preview.src=mediaUrl(fileBase,rel);
+  }
+  // Decoding can fail for a damaged image. The visible viewer handles that error.
+  preview.decode?.().catch(()=>{});
+  adjacent.set(rel,preview);
+ }
+ neighbors=adjacent;
+}
+function showImage(){
+ image.onload=()=>{
+  status.hidden=true;
+  image.style.visibility="visible";
+  if(!navigating)preloadNeighbors();
+ };
+ image.onerror=()=>{
+  status.textContent="Unable to display this image. It may be damaged or unsupported.";
+  status.hidden=false;
+  image.style.visibility="hidden";
+ };
+ if(image.complete){
+  if(image.naturalWidth)image.onload();else image.onerror();
+ }else{
+  status.textContent="Loading image…";
+  status.hidden=false;
+  image.style.visibility="hidden";
+ }
+}
+showImage();
 
 function isFullscreen(){return document.fullscreenElement===stage;}
 async function toggleFullscreen(){
@@ -81,25 +108,44 @@ function renderNav(which,data,direction){
  link.dataset.rel=data.relpath;
 }
 async function move(direction){
+ if(navigating){queued=direction;return;}
  const link=navLink(direction);
- if(!link||navigating)return;
+ if(!link)return;
  navigating=true;
+ const rel=link.dataset.rel,href=link.href;
+ const next=neighbors.get(rel)||new Image();
+ next.fetchPriority="high";
+ if(!next.src){
+  next.dataset.rel=rel;
+  next.src=mediaUrl(fileBase,rel);
+ }
+ next.alt=rel.split("/").pop();
+ // Reuse the decoded node, including on reversal. Private responses are no-store.
+ image.onload=image.onerror=null;
+ neighbors=new Map([[image.dataset.rel,image]]);
+ image.replaceWith(next);
+ image=next;
+ image.id="viewerImage";
+ showImage();
+ title.textContent=image.alt;
+ document.title=image.alt+" · LANStream";
+ history.replaceState(null,"",href);
  try{
-  const response=await fetch(mediaUrl(navigationBase,link.dataset.rel),{cache:"no-store"});
+  const response=await fetch(mediaUrl(navigationBase,rel),{cache:"no-store"});
   if(!response.ok)throw new Error("navigation failed");
   const data=await response.json();
-  status.textContent="Loading image…";status.hidden=false;image.style.visibility="hidden";
-  image.src=data.image_url;
-  image.alt=data.filename;
-  title.textContent=data.filename;
-  document.title=data.filename+" · LANStream";
-  history.replaceState(null,"",data.viewer_url);
   renderNav("previous",data.previous,-1);
   renderNav("next",data.next,1);
  }catch(_){
-  location.href=link.href;
- }finally{
-  navigating=false;
+  location.replace(href);
+  return;
+ }
+ navigating=false;
+ if(image.complete)preloadNeighbors();
+ if(queued){
+  const direction=queued;
+  queued=0;
+  move(direction);
  }
 }
 stage.addEventListener("click",e=>{
