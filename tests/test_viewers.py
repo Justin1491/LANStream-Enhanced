@@ -103,6 +103,34 @@ class ViewerRoutes(unittest.TestCase):
         self.jpeg(self.fetch('image-file', 'image_next'))
         self.jpeg(self.fetch('image-file', 'image_tiff'))
 
+    def test_direct_link_before_index_skips_hidden_neighbor(self):
+        self.index.hide_file(self.root, self.files['image_next'], pending=True)
+        data = self.fetch('api/image-navigation', 'image_first').get_json()
+        self.assertEqual(data['next']['relpath'], self.files['image_tiff'])
+        self.assertTrue(self.index.wait_for_idle())
+        self.assertEqual(self.fetch('api/image-navigation', 'image_first').get_json(), data)
+
+    def test_indexed_navigation_uses_natural_order_and_profile_without_rescanning(self):
+        folder = self.root / 'Images'
+        for name in ('4.jpg', '04.jpg', '5.mp4', '6.jpg', '10.jpg'):
+            (folder / name).touch()
+        self.index.listing(self.root, 'Images')
+        self.assertTrue(self.index.wait_for_idle())
+        self.config.write_text(f'<alice>\n{self.root}\n-/Images/6.jpg\n<bob>\n{self.root}\n', encoding='utf-8')
+        with patch('os.scandir', side_effect=AssertionError('unexpected folder scan')):
+            page = self.client.get('/image/0/Images/4.jpg')
+            self.assertIn(b'data-rel="Images/10.jpg"', page.data)
+            self.assertNotIn(b'6.jpg', page.data)
+            data = self.client.get('/api/image-navigation/0/Images/4.jpg').get_json()
+            self.assertEqual(data['previous']['relpath'], 'Images/04.jpg')
+            self.assertEqual(data['next']['relpath'], 'Images/10.jpg')
+            last = self.client.get('/api/image-navigation/0/Images/10.jpg').get_json()
+            self.assertEqual(last['previous']['relpath'], 'Images/4.jpg')
+            self.assertIsNone(last['next'])
+            self.client.post('/login', data={'password': 'bob'})
+            data = self.client.get('/api/image-navigation/0/Images/4.jpg').get_json()
+            self.assertEqual(data['next']['relpath'], 'Images/6.jpg')
+
     def test_documents_page_counts_dimensions_and_natural_order(self):
         for key in ('pdf', 'cbz', 'cbr'):
             with self.subTest(key=key):

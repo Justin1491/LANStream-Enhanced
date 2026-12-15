@@ -25,7 +25,17 @@ const stage=document.getElementById("viewerStage"),
  image=document.getElementById("viewerImage"),
  title=document.getElementById("viewerTitle"),
  status=document.getElementById("viewerStatus");
-image.onload=()=>{status.hidden=true;image.style.visibility="visible";};
+const fileBase={{ url_for('image_file',root_index=root_index,relpath='__REL__')|tojson }};
+let preloads=[];
+function preloadNeighbors(){
+ preloads=[navLink(-1),navLink(1)].filter(Boolean).map(link=>{
+  const preview=new Image();
+  preview.fetchPriority="low";
+  preview.src=mediaUrl(fileBase,link.dataset.rel);
+  return preview;
+ });
+}
+image.onload=()=>{status.hidden=true;image.style.visibility="visible";preloadNeighbors();};
 image.onerror=()=>{status.textContent="Unable to display this image. It may be damaged or unsupported.";status.hidden=false;image.style.visibility="hidden";};
 if(image.complete){if(image.naturalWidth)image.onload();else image.onerror();}
 const navigationBase={{ url_for('image_navigation',root_index=root_index,relpath='__REL__')|tojson }};
@@ -51,8 +61,8 @@ updateFullscreen();
 function navLink(direction){
  return document.querySelector(direction<0?".viewer-prev":".viewer-next");
 }
-function navApi(rel){
- return navigationBase.replace("__REL__",rel.split("/").map(encodeURIComponent).join("/"));
+function mediaUrl(base,rel){
+ return base.replace("__REL__",()=>rel.split("/").map(encodeURIComponent).join("/"));
 }
 function renderNav(which,data,direction){
  let link=navLink(direction);
@@ -73,13 +83,9 @@ function renderNav(which,data,direction){
 async function move(direction){
  const link=navLink(direction);
  if(!link||navigating)return;
- if(!isFullscreen()){
-  location.href=link.href;
-  return;
- }
  navigating=true;
  try{
-  const response=await fetch(navApi(link.dataset.rel),{cache:"no-store"});
+  const response=await fetch(mediaUrl(navigationBase,link.dataset.rel),{cache:"no-store"});
   if(!response.ok)throw new Error("navigation failed");
   const data=await response.json();
   status.textContent="Loading image…";status.hidden=false;image.style.visibility="hidden";
@@ -98,7 +104,7 @@ async function move(direction){
 }
 stage.addEventListener("click",e=>{
  const link=e.target.closest(".viewer-nav");
- if(!link)return;
+ if(!link||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
  e.preventDefault();
  move(link.classList.contains("viewer-prev")?-1:1);
 });

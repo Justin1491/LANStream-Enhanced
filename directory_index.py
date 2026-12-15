@@ -727,6 +727,36 @@ class DirectoryIndex:
             result.update(version=folder['version'] if folder else None, updated_at=folder['updated'] if folder else None, state=error_state or ('stale' if stale else 'ready' if folder else 'loading'), refreshing=key in self._jobs or (rid, relative) in self._jobs, error=error)
             return result
 
+    def image_siblings(self, root, relative, excluded=()):
+        """Return adjacent visible images, or None for a missing snapshot or file."""
+        directory, _, name = _relative(relative).rpartition('/')
+        rid = root_id(root)
+        extra, values = self._exclusion_sql(root, excluded)
+        with self._condition:
+            directory = self._cached_directory(self._db, rid, directory)
+            current = self._db.execute(
+                'SELECT f.version,f.updated FROM folders f JOIN entries e USING(root,directory,version) '
+                "WHERE f.root=? AND f.directory=? AND e.name=? AND e.kind='image'",
+                (rid, directory, name)).fetchone()
+            if not current or time.time() - current['updated'] >= self.ttl:
+                self._schedule(root, directory)
+            if not current:
+                return None
+
+            def neighbor(op, order):
+                # Seek into entries_name_order, breaking natural ties (1 vs 01) by spelling.
+                row = self._db.execute(
+                    'SELECT e.rel FROM entries e INDEXED BY entries_name_order '
+                    "WHERE e.root=? AND e.directory=? AND e.version=? AND (e.kind='folder')=0 "
+                    f"AND e.kind='image' AND e.name COLLATE NATURAL_NAME {op}= ? "
+                    f'AND (e.name COLLATE NATURAL_NAME,e.name) {op} (?,?) '
+                    'AND ' + ' AND '.join([self._visible_sql(), *extra]) +
+                    f' ORDER BY e.name COLLATE NATURAL_NAME {order},e.name {order} LIMIT 1',
+                    (rid, directory, current['version'], name, name, name, *values)).fetchone()
+                return row[0] if row else None
+
+            return neighbor('<', 'DESC'), neighbor('>', 'ASC')
+
     def thumbnail_entry(self, root, relative):
         relative = _relative(relative)
         self._register_roots([root])

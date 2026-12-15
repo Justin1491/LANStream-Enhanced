@@ -533,25 +533,41 @@ def natural_sort_key(value: str) -> list[Any]:
 
 
 def image_siblings(root: Path, source: Path) -> tuple[str | None, str | None]:
-    root = root.resolve(strict=False)
+    profile = active_profile()
+    if not profile:
+        abort(404)
     try:
-        items = [
-            p for p in source.parent.iterdir()
-            if media_kind(p) == "image" and not path_is_excluded(p)
-        ]
-    except OSError:
+        canonical = root.resolve()
+        relative = source.relative_to(canonical).as_posix()
+        excluded = [path.resolve() for path in profile['excluded']]
+        blocked = [path.relative_to(canonical).as_posix() for path in excluded
+                   if path.is_relative_to(canonical)]
+        siblings = directory_index.image_siblings(root, relative, blocked)
+        if siblings is not None:
+            return siblings
+
+        # Direct links can precede the first snapshot. Use directory metadata
+        # without opening every file on the share while the index catches up.
+        with os.scandir(source.parent) as entries:
+            names = [entry.name for entry in entries
+                     if Path(entry.name).suffix.lower() in IMAGE_EXTENSIONS
+                     and entry.is_file(follow_symlinks=False)
+                     and not getattr(entry.stat(follow_symlinks=False), 'st_file_attributes', 0) & 0x400
+                     and source.with_name(entry.name) not in excluded]
+        names.sort(key=lambda name: (natural_sort_key(name), name))
+        index = names.index(source.name)
+
+        def neighbor(step):
+            for i in range(index + step, len(names) if step > 0 else -1, step):
+                candidate = source.with_name(names[i]).relative_to(canonical).as_posix()
+                entry = directory_index.thumbnail_entry(root, candidate)
+                if entry is None or entry['visible']:
+                    return candidate
+            return None
+
+        return neighbor(-1), neighbor(1)
+    except (ValueError, OSError, RuntimeError):
         return None, None
-    items.sort(key=lambda p: natural_sort_key(p.name))
-    try:
-        index = next(i for i, item in enumerate(items) if item.resolve(strict=False) == source.resolve(strict=False))
-    except (StopIteration, OSError, RuntimeError):
-        return None, None
-    previous = items[index - 1] if index > 0 else None
-    following = items[index + 1] if index + 1 < len(items) else None
-    return (
-        previous.relative_to(root).as_posix() if previous else None,
-        following.relative_to(root).as_posix() if following else None,
-    )
 
 
 def cache_root_key(root: Path, *, resolve=True) -> str:

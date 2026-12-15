@@ -120,6 +120,12 @@ Use **File type** in Browse, Search or Favorites to choose **All**, **Videos**,
 text/Markdown files. Folders remain visible for navigation. The filter combines
 with filename filtering and applies before pagination; changing it returns to
 page 1. The URL preserves the selection for reloads and Browser Back/Forward.
+The image viewer uses the folder index for previous and next images in natural
+filename order. It loads adjacent images in the background once the current
+image is visible. Arrows and swipes change images in place, including in
+fullscreen. Browser Back returns to the page you opened the viewer from.
+Refresh the folder after changing files outside LANStream to update navigation.
+
 Confirmed indexed files reuse local cached thumbnails without checking the media
 share on each image request. Canonical access checks are reused for the confirmed
 folder snapshot. Index refreshes detect changes; until then, a changed
